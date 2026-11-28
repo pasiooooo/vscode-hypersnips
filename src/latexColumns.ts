@@ -7,7 +7,7 @@ const MAX_COLUMNS = 1024;
 const MAX_SPEC_DEPTH = 16;
 const TABLES = new Set(['array', 'tabular', 'tabular*', 'tabularx', 'longtable']);
 
-interface Group { value: string; start: number; end: number }
+interface Group { value: string; end: number }
 interface Row {
   start: number; end: number; dataStart?: number; bodyEnd: number; columns: number;
   occupiedColumns: number; separators: { start: number; column: number }[];
@@ -31,7 +31,7 @@ function groupAt(text: string, start: number, open = '{', close = '}'): Group | 
       index = group.end - 1;
     } else if (text[index] === open) depth++;
     else if (text[index] === close && --depth === 0) {
-      return { value: text.slice(start + 1, index), start, end: index + 1 };
+      return { value: text.slice(start + 1, index), end: index + 1 };
     }
   }
   return undefined;
@@ -95,34 +95,29 @@ function specColumns(spec: string, depth = 0, keepColumns?: number): {
   return columns ? { columns, appendOffset, columnEnds, prefix, trailing: trailingInside + spec.slice(appendOffset), trailingInside } : undefined;
 }
 
-function optionalPosition(text: string, index: number, groups?: Group[]): number | undefined {
+function optionalPosition(text: string, index: number): number | undefined {
   index = skipSpace(text, index);
   if (text[index] !== '[') return index;
-  const group = groupAt(text, index, '[', ']');
-  if (group) groups?.push(group);
-  return group?.end;
+  return groupAt(text, index, '[', ']')?.end;
 }
 
-export function getAlignmentDeclaration(text: string, name: string): {
+function getAlignmentDeclaration(text: string, name: string): {
   start: number; columns?: number; appendOffset?: number; columnEnds?: number[]; specificationStart?: number; trailingInside?: string;
-  groups: Group[];
 } | undefined {
-  const groups: Group[] = [];
   const counted = /^(?:alignedat\*?|x?alignat\*?|xxalignat)$/.test(name);
   if (!TABLES.has(name) && !counted) {
     const optional = name === 'aligned' && text[skipSpace(text, 0)] === '[' ||
       /^[pbBvV]?(?:small)?matrix\*$/.test(name) && text[0] === '[';
-    const start = optional ? optionalPosition(text, 0, groups) : 0;
+    const start = optional ? optionalPosition(text, 0) : 0;
     if (start === undefined) return undefined;
-    return { start, groups, columns: /^(?:d?r?cases\*?|split)$/.test(name) ? 2 : /^eqnarray\*?$/.test(name) ? 3 : undefined };
+    return { start, columns: /^(?:d?r?cases\*?|split)$/.test(name) ? 2 : /^eqnarray\*?$/.test(name) ? 3 : undefined };
   }
-  let index = TABLES.has(name) || /^alignedat\*?$/.test(name) ? optionalPosition(text, 0, groups) : 0;
+  let index = TABLES.has(name) || /^alignedat\*?$/.test(name) ? optionalPosition(text, 0) : 0;
   if (index === undefined) return undefined;
   if (name === 'tabular*' || name === 'tabularx') {
     const width = groupAt(text, index);
     if (!width) return undefined;
-    groups.push(width);
-    index = optionalPosition(text, width.end, groups);
+    index = optionalPosition(text, width.end);
     if (index === undefined) return undefined;
   }
   const argument = groupAt(text, index);
@@ -131,8 +126,7 @@ export function getAlignmentDeclaration(text: string, name: string): {
   const columns = TABLES.has(name) ? specification?.columns : positiveInteger(argument.value);
   const count = columns && (TABLES.has(name) ? columns : columns * 2);
   if (!count || count > MAX_COLUMNS) return undefined;
-  groups.push(argument);
-  return { start: argument.end, columns: count, groups,
+  return { start: argument.end, columns: count,
     specificationStart: specification ? argument.end - 1 - argument.value.length : undefined,
     trailingInside: specification?.trailingInside,
     columnEnds: specification?.columnEnds.map((end) => argument.end - 1 - argument.value.length + end),
@@ -361,19 +355,20 @@ function columnSpecificationEdit(structure: AlignmentStructure, expected: number
   }
 }
 
-export function getAlignmentColumnEdits(structure: AlignmentStructure, offset?: number, shrinkIncomplete = false): TextEdit[] {
+export function getAlignmentColumnEdits(structure: AlignmentStructure, offset?: number, removedSeparator = false): TextEdit[] {
   if (!structure.closed) return [];
   const canShrink = !structure.rows.some((row) => !row.valid && row.content);
   const position = offset === undefined ? undefined : offset - structure.base;
   const rows = structure.rows.filter((row) => row.valid && (row.content || (row.complete && !row.nonData) ||
-    (shrinkIncomplete && !row.nonData && position !== undefined && row.start <= position && position <= row.end)));
+    (removedSeparator && !row.nonData && position !== undefined && row.start <= position && position <= row.end)));
   if (!rows.length) return [];
   const widest = rows.reduce((width, row) => Math.max(width, row.columns), 0);
-  const active = position === undefined ? undefined : rows.find((row) =>
-    row.start <= position && position <= row.end && position >= row.controlEnd && (row.content || row.complete));
+  const removalRow = !removedSeparator || position === undefined ? undefined : rows.find((row) =>
+    row.start <= position && position <= row.end && position >= row.controlEnd);
   const occupied = rows.reduce((width, row) => Math.max(width, row.occupiedColumns), 1);
-  // Empty tails follow the active row; real content, including spans, sets the minimum width.
-  const expected = Math.max(occupied, active?.columns ?? widest);
+  // Ordinary typing in a shorter (often unfinished) row must not erase existing empty columns.
+  // Only the row where a real separator was removed can reduce the width of its peers.
+  const expected = Math.max(occupied, removalRow?.columns ?? (canShrink ? widest : occupied));
   const edits = rows.filter((row) => row.complete && row.columns < expected).map((row) => ({
     start: structure.base + (row.content ? row.bodyEnd : row.end),
     end: structure.base + (row.content ? row.bodyEnd : row.end),
@@ -381,13 +376,13 @@ export function getAlignmentColumnEdits(structure: AlignmentStructure, offset?: 
   }));
   for (const row of rows) {
     for (const separator of row.separators) {
-      if (canShrink && separator.column >= expected) {
+      if (removalRow && canShrink && separator.column >= expected) {
         const start = structure.base + separator.start;
         edits.push({ start, end: start + 1, text: '' });
       }
     }
   }
-  const specification = columnSpecificationEdit(structure, expected, shrinkIncomplete || rows.some((row) => row.complete));
+  const specification = columnSpecificationEdit(structure, expected, !!removalRow);
   if (specification) edits.push(specification);
   return edits.sort((a, b) => a.start - b.start);
 }

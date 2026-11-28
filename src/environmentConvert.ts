@@ -1,5 +1,7 @@
 import type { LatexDocumentSnapshot } from './latexDocumentState';
 import {
+  findInlineLatexLiteralEnd,
+  INLINE_LATEX_LITERAL_COMMAND,
   isEscaped,
   LATEX_ENVIRONMENT_TOKEN,
   LatexContextOptions,
@@ -7,7 +9,6 @@ import {
   VERBATIM_LIKE_ENVIRONMENTS,
 } from './latexContext';
 import { TextEdit } from './latexEdit';
-import { findLatexBoundaryPair } from './latexPairDelete';
 
 export const CONVERTIBLE_ENVIRONMENTS = [
   'align',
@@ -595,6 +596,85 @@ export function isValidEnvironmentName(name: string) {
   return /^[^{}\s]+$/.test(name);
 }
 
+// The general environment index can recover from malformed nesting. Before mirroring a
+// name edit, require both markers to close the same TeX scope without that recovery.
+function hasMatchingEnvironmentScope(text: string, pair: LatexEnvironmentPair): boolean {
+  const stack: string[] = [];
+  const tokens = /\\[a-zA-Z@]+\*?|\\[^\r\n]|\$+|[{}%]/g;
+  const header = new RegExp(LATEX_ENVIRONMENT_TOKEN.source, 'y');
+  const sizedDelimiter = /[ \t]*(?:\\(?:[a-zA-Z@]+|[^ \t\r\n])|[()[\]<>./|])/y;
+  const opaque = new Set([...VERBATIM_LIKE_ENVIRONMENTS,
+    'BVerbatim', 'LVerbatim', 'SaveVerbatim', 'VerbatimOut', 'filecontents', 'filecontents*']);
+  let math: string | undefined, targetDepth: number | undefined;
+  let match: RegExpExecArray | null;
+  while ((match = tokens.exec(text)) && match.index <= pair.endStart) {
+    const symbol = match[0];
+    if (symbol === '%') {
+      const newline = text.indexOf('\n', tokens.lastIndex);
+      if (newline < 0) return false;
+      tokens.lastIndex = newline + 1;
+      continue;
+    }
+    if (INLINE_LATEX_LITERAL_COMMAND.test(symbol)) {
+      const end = findInlineLatexLiteralEnd(text, symbol, tokens.lastIndex);
+      if (end === undefined) return false;
+      tokens.lastIndex = end;
+      continue;
+    }
+    if (/^\\(?:if[a-zA-Z@]*|else|or|fi|unless|catcode)\*?$/.test(symbol)) return false;
+
+    let close: string;
+    if (/^\\(?:begin|end)\*?$/.test(symbol)) {
+      header.lastIndex = match.index;
+      const marker = header.exec(text);
+      const name = marker?.[2].trim();
+      if (!marker || !name || /[{}\\%\s]/.test(name)) return false;
+      tokens.lastIndex = header.lastIndex;
+      close = `\\end{${name}}`;
+      if (marker[1] === 'begin') {
+        if (opaque.has(name)) {
+          const terminator = new RegExp(`^\\\\end\\{${name.replace(/\*/g, '\\*')}\\}\\r?$`, 'gm');
+          terminator.lastIndex = header.lastIndex;
+          if (!terminator.exec(text)) return false;
+          tokens.lastIndex = terminator.lastIndex;
+        } else {
+          stack.push(close);
+          if (match.index === pair.beginStart && tokens.lastIndex === pair.beginEnd && !/[\r\n]/.test(marker[0])) {
+            targetDepth = stack.length;
+          }
+        }
+        continue;
+      }
+      if (stack.length === targetDepth) return stack[stack.length - 1] === close &&
+        match.index === pair.endStart && tokens.lastIndex === pair.endEnd && !/[\r\n]/.test(marker[0]);
+    } else if (symbol === '{' || symbol === '\\begingroup' || symbol === '\\bgroup') {
+      stack.push(symbol === '{' ? '}' : symbol === '\\begingroup' ? '\\endgroup' : '\\egroup');
+      continue;
+    } else if (/^\\(?:left|middle|right|[bB]igg?[lmr]?)$/.test(symbol)) {
+      sizedDelimiter.lastIndex = tokens.lastIndex;
+      if (!sizedDelimiter.exec(text)) return false;
+      tokens.lastIndex = sizedDelimiter.lastIndex;
+      if (symbol === '\\left') stack.push('\\right');
+      if (symbol !== '\\right') continue;
+      close = symbol;
+    } else if (symbol.startsWith('$') || symbol === '\\(' || symbol === '\\[') {
+      if (symbol.startsWith('$') && symbol.length > 2) return false;
+      if (!math) {
+        math = symbol === '\\(' ? '\\)' : symbol === '\\[' ? '\\]' : symbol;
+        stack.push(math);
+        continue;
+      }
+      if (symbol !== math) return false;
+      close = symbol;
+    } else if (['}', '\\endgroup', '\\egroup', '\\)', '\\]'].includes(symbol)) close = symbol;
+    else continue;
+
+    if (stack.pop() !== close) return false;
+    if (close === math) math = undefined;
+  }
+  return false;
+}
+
 export interface EnvironmentNameLink {
   source: { start: number; end: number };
   partner: { start: number; end: number };
@@ -620,9 +700,7 @@ export function createEnvironmentNameSyncPlan(
     if (inside(begin)) link = { source: begin, partner: end };
     else if (inside(end)) link = { source: end, partner: begin };
     else return unhandled;
-    const strictPair = findLatexBoundaryPair(beforeText, pair.beginStart, 'right');
-    if (strictPair?.[0].end !== pair.beginEnd || strictPair[1].start !== pair.endStart ||
-      strictPair[1].end !== pair.endEnd) return unhandled;
+    if (!hasMatchingEnvironmentScope(beforeText, pair)) return unhandled;
   }
 
   const delta = change.text.length - change.rangeLength;

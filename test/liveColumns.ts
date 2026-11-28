@@ -33,13 +33,26 @@ for (const [source, expected] of [
 ] as const) {
   const marked = '\\begin{tabular}{lll}\n' + source + '\n\\end{tabular}';
   const offset = marked.indexOf('|'), text = marked.replace('|', '');
-  const edits = getAutoAlignmentEdits(text, offset, {}, 4, new Map(), new LatexDocumentState(text));
+  const edits = getAutoAlignmentEdits(text, offset, {}, 4, new Map(), new LatexDocumentState(text), true);
   for (let i = 1; i < edits.length; i++) assert.ok(edits[i - 1].end <= edits[i].start);
   const result = applyTextEditsToString(text, edits);
   assert.strictEqual(result.split('\n').slice(1, -1).join('\n').replace(/[ \t]/g, ''), expected,
-    'active-row empty columns follow the edit without removing occupied columns');
+    'removing a real separator synchronizes the edited row without removing occupied columns');
   const mapped = mapAlignmentOffset(offset, edits);
   assert.deepStrictEqual(getAutoAlignmentEdits(result, mapped), [], 'shrinking and growing are stable');
+}
+
+{
+  let text = '\\begin{tabular}{lcr}\n  a & b & \\\\\n  short\n\\end{tabular}';
+  for (const char of 'xyz') {
+    const offset = text.lastIndexOf('\n\\end');
+    text = text.slice(0, offset) + char + text.slice(offset);
+    const edits = getAutoAlignmentEdits(text, offset + 1);
+    text = applyTextEditsToString(text, edits);
+    assert.ok(text.startsWith('\\begin{tabular}{lcr}'));
+    assert.strictEqual((text.match(/&/g) || []).length, 2, 'typing in the unfinished row preserves the empty third column');
+    assert.deepStrictEqual(getAutoAlignmentEdits(text, text.indexOf('a &')), [], 'another row cannot reverse the layout');
+  }
 }
 
 for (const peer of ['a', '']) {

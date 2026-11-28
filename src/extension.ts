@@ -7,7 +7,6 @@ import { HSnippet } from './hsnippet';
 import { HSnippetInstance } from './hsnippetInstance';
 import { getAutoAlignmentEdits, mapAlignmentOffset } from './latexAlignment';
 import { getAlignmentStructure } from './latexColumns';
-import { CommandArguments, DeleteDirection, getPairedDeletePlan, PairedDeleteProgress } from './latexPairDelete';
 import { getFontCharacterWidths } from './fontMetrics';
 import { parse } from './parser';
 import { getSnippetDir } from './utils';
@@ -60,15 +59,17 @@ let snippetLoadSequence = 0;
 const SNIPPET_STACK: HSnippetInstance[] = [];
 
 let insertingSnippet = false;
-let applyingLatexEdit: boolean | 'pairedDelete' | 'nameSync' = false;
-let pairedDeleteEdit: Promise<boolean> | undefined;
-let pairedDeleteProgress: { editor: vscode.TextEditor; version: number; session: symbol; previousCaret: number;
-    progress: PairedDeleteProgress } | undefined;
-let remainingCommandArguments: { document: vscode.TextDocument; version: number; arguments: CommandArguments } | undefined;
+let applyingLatexEdit: boolean | 'nameSync' = false;
 let pendingEnvironmentName: { document: vscode.TextDocument; version: number; link: EnvironmentNameLink;
     edits: TextEdit[] } | undefined;
-let aligningLatex = false;
-let alignmentTimer: ReturnType<typeof setTimeout> | undefined;
+interface AlignmentRequest {
+    editor: vscode.TextEditor;
+    version: number;
+    targets: Map<number, number>; // environment begin -> last edited position
+    timer?: ReturnType<typeof setTimeout>;
+}
+let pendingAlignment: AlignmentRequest | undefined;
+const alignmentWrites = new WeakMap<vscode.TextDocument, { version: number; edits: Map<number, TextEdit> }>();
 let cursorRequest = 0;
 let columnRemovalSequence = 0;
 let pendingColumnRemovals = new WeakMap<vscode.TextDocument, {
@@ -192,7 +193,7 @@ async function typeText(text: string) {
 }
 
 async function applyEdits(editor: vscode.TextEditor, edits: TextEdit[], undoStopBefore = true, undoStopAfter = true,
-    kind: true | 'pairedDelete' | 'nameSync' = true) {
+    kind: true | 'nameSync' = true) {
     applyingLatexEdit = kind;
     try {
         return await editor.edit((editBuilder) => {
@@ -211,93 +212,68 @@ async function applyEdits(editor: vscode.TextEditor, edits: TextEdit[], undoStop
     }
 }
 
-async function pairedDelete(direction: DeleteDirection) {
-    const editor = vscode.window.activeTextEditor;
-    if (!editor || (direction !== 'left' && direction !== 'right')) return;
-    const document = editor.document;
-    if (pairedDeleteEdit) {
-        const session = pairedDeleteProgress?.session;
-        if (session === undefined) return;
-        do {
-            await pairedDeleteEdit;
-            if (vscode.window.activeTextEditor !== editor || pairedDeleteProgress?.session !== session) return;
-        } while (pairedDeleteEdit);
-        if (pairedDeleteProgress?.editor !== editor || pairedDeleteProgress.version !== document.version) return;
-    }
-    const previous = pairedDeleteProgress;
-    pairedDeleteProgress = undefined;
-    if (['latex', 'tex'].includes(document.languageId) && editor.selections.length === 1 &&
-        !insertingSnippet && !applyingLatexEdit && SNIPPET_STACK[0]?.editor.document !== document &&
-        vscode.workspace.getConfiguration('hsnips', document).get<boolean>('pairedDelete.enabled', true)) {
-        const snapshot = getDocumentState(document);
-        const progress = previous?.editor === editor && previous.version === snapshot.version ? previous.progress : undefined;
-        const saved = remainingCommandArguments;
-        const plan = getPairedDeletePlan(snapshot.text, document.offsetAt(editor.selection.start),
-            document.offsetAt(editor.selection.end), direction, progress,
-            saved?.document === document && saved.version === snapshot.version ? saved.arguments : undefined);
-        if (plan) {
-            if (plan.progress) {
-                pairedDeleteProgress = { editor, version: snapshot.version + 1, progress: plan.progress,
-                    session: plan.continued ? previous!.session : Symbol(), previousCaret: document.offsetAt(editor.selection.active) };
-            }
-            pairedDeleteEdit = applyEdits(editor, plan.edits, !plan.continued, !plan.progress, 'pairedDelete');
-            let applied = false;
-            try {
-                applied = await pairedDeleteEdit;
-                remainingCommandArguments = applied && plan.remainingCommand && document.version === snapshot.version + 1 ?
-                    { document, version: document.version, arguments: plan.remainingCommand } : undefined;
-            } finally {
-                pairedDeleteEdit = undefined;
-                if (!applied) pairedDeleteProgress = undefined;
-            }
-            return;
-        }
-    }
-    await vscode.commands.executeCommand(direction === 'left' ? 'deleteLeft' : 'deleteRight');
+function alignmentConfig(document: vscode.TextDocument) {
+    return vscode.workspace.getConfiguration('hsnips', { uri: document.uri, languageId: document.languageId });
 }
 
 function isAutoAlignEnabled(document: vscode.TextDocument) {
-    return vscode.workspace.getConfiguration('hsnips', {
-        uri: document.uri, languageId: document.languageId,
-    }).get<boolean>('autoAlign.enabled', true);
+    return alignmentConfig(document).get<boolean>('autoAlign.enabled', true);
 }
 
-function trackColumnRemovals(event: vscode.TextDocumentChangeEvent, previous?: LatexDocumentState) {
+function cancelAlignment() {
+    if (pendingAlignment?.timer !== undefined) clearTimeout(pendingAlignment.timer);
+    pendingAlignment = undefined;
+}
+
+// Changes are sorted and expressed in the previous document's coordinates. Discard a
+// replaced environment opener; keep a row anchor beside its text (before a new newline).
+function mapChangedOffset(offset: number, changes: readonly SingleTextChange[], row: true): number;
+function mapChangedOffset(offset: number, changes: readonly SingleTextChange[], row?: false): number | undefined;
+function mapChangedOffset(offset: number, changes: readonly SingleTextChange[], row = false) {
+    let delta = 0;
+    for (const change of changes) {
+        if (change.rangeOffset > offset) break;
+        if (row && change.rangeOffset === offset) return offset + delta;
+        if (offset < change.rangeOffset + change.rangeLength) {
+            return row ? change.rangeOffset + delta + Math.min(offset - change.rangeOffset, change.text.length) : undefined;
+        }
+        delta += change.text.length - change.rangeLength;
+    }
+    return offset + delta;
+}
+
+function isAlignmentEnvironment(name: string) {
+    return ALIGNMENT_SEPARATOR_ENVIRONMENTS.includes(name) || getLatexContextOptions().extraAlignmentEnvironments?.includes(name);
+}
+
+function trackColumnRemovals(event: vscode.TextDocumentChangeEvent, changes: readonly SingleTextChange[],
+    ownEdit: boolean, previous?: LatexDocumentState) {
     const pending = pendingColumnRemovals.get(event.document);
     if (pending?.version == event.document.version) return;
-    if (!pending && (aligningLatex || !event.contentChanges.some((change) =>
+    if (!pending && (ownEdit || !changes.some((change) =>
         previous?.text.slice(change.rangeOffset, change.rangeOffset + change.rangeLength).includes('&')))) return;
-    const changes = [...event.contentChanges].sort((a, b) => a.rangeOffset - b.rangeOffset);
-    function mapBegin(offset: number, retainInside = false): number | undefined {
-        let delta = 0;
-        for (const change of changes) {
-            if (change.rangeLength && change.rangeOffset <= offset && offset < change.rangeOffset + change.rangeLength) {
-                return retainInside ? change.rangeOffset + delta + Math.min(offset - change.rangeOffset, change.text.length) : undefined;
-            }
-            if (change.rangeOffset + change.rangeLength <= offset) delta += change.text.length - change.rangeLength;
-        }
-        return offset + delta;
-    }
     const tokens = new Map<number, { id: number; offset: number }>();
-    if (!event.reason && pending?.version == previous?.version) {
-        for (const [begin, token] of pending?.tokens || []) {
-            const mapped = mapBegin(begin);
-            if (mapped !== undefined) tokens.set(mapped, { id: token.id, offset: mapBegin(token.offset, true)! });
+    if (pending && pending.version === previous?.version) {
+        for (const [begin, token] of pending.tokens) {
+            const mapped = mapChangedOffset(begin, changes);
+            if (mapped !== undefined) tokens.set(mapped, { id: token.id, offset: mapChangedOffset(token.offset, changes, true) });
         }
     }
     for (const change of changes) {
-        if (!aligningLatex && previous && previous.text.slice(change.rangeOffset, change.rangeOffset + change.rangeLength).includes('&')) {
+        if (!ownEdit && previous && previous.text.slice(change.rangeOffset, change.rangeOffset + change.rangeLength).includes('&')) {
             const pair = previous.environmentPairAt(change.rangeOffset);
-            if (pair && change.rangeOffset >= pair.beginEnd && change.rangeOffset + change.rangeLength <= pair.endStart) {
+            if (pair && isAlignmentEnvironment(pair.name) && change.rangeOffset >= pair.beginEnd &&
+                change.rangeOffset + change.rangeLength <= pair.endStart) {
                 const structure = getAlignmentStructure(previous.text, pair, previous);
-                if (structure?.rows.some((row) => row.valid && row.separators.some((separator) => {
-                    const offset = structure.base + separator.start;
-                    return offset >= change.rangeOffset && offset < change.rangeOffset + change.rangeLength;
-                }))) {
-                    const begin = mapBegin(pair.beginStart);
-                    if (begin !== undefined && !event.reason) tokens.set(begin,
-                        { id: ++columnRemovalSequence, offset: mapBegin(change.rangeOffset, true)! });
-                }
+                if (!structure) continue;
+                const start = change.rangeOffset - structure.base, end = start + change.rangeLength;
+                const row = structure.rows.find(row => row.valid && row.start <= start && end <= row.end);
+                const removed = row?.separators.filter(separator => start <= separator.start && separator.start < end).length || 0;
+                // A whole-row deletion or a replacement retaining its separators is not a request to shrink peers.
+                if (removed <= (change.text.match(/&/g)?.length || 0)) continue;
+                const begin = mapChangedOffset(pair.beginStart, changes);
+                if (begin !== undefined) tokens.set(begin,
+                    { id: ++columnRemovalSequence, offset: mapChangedOffset(change.rangeOffset, changes, true) });
             }
         }
     }
@@ -305,56 +281,86 @@ function trackColumnRemovals(event: vscode.TextDocumentChangeEvent, previous?: L
     else pendingColumnRemovals.delete(event.document);
 }
 
-function scheduleAlignment(editor: vscode.TextEditor, event: vscode.TextDocumentChangeEvent, previous?: LatexDocumentState) {
-    if (applyingLatexEdit === 'pairedDelete' || event.reason || !isLatexLikeDocument(event.document) ||
-        !event.contentChanges.length || !isAutoAlignEnabled(event.document)) {
-        if (alignmentTimer) clearTimeout(alignmentTimer);
-        pendingColumnRemovals.delete(event.document);
+function takeAlignmentWrite(event: vscode.TextDocumentChangeEvent) {
+    const write = alignmentWrites.get(event.document);
+    if (!write || !event.contentChanges.length) return false;
+    alignmentWrites.delete(event.document);
+    return !event.reason && write.version === event.document.version && write.edits.size === event.contentChanges.length &&
+        event.contentChanges.every(({ rangeOffset, rangeLength, text }) => {
+            const edit = write.edits.get(rangeOffset);
+            return edit && edit.end - edit.start === rangeLength && edit.text === text;
+        });
+}
+
+function scheduleAlignment(editor: vscode.TextEditor, event: vscode.TextDocumentChangeEvent, previous?: LatexDocumentState,
+    ownEdit = takeAlignmentWrite(event)) {
+    const document = event.document;
+    if (!event.contentChanges.length) return; // e.g. dirty-state notifications are not edits
+    if (event.reason || !isLatexLikeDocument(document) || !isAutoAlignEnabled(document)) {
+        cancelAlignment();
+        pendingColumnRemovals.delete(document);
         return;
     }
-    trackColumnRemovals(event, previous);
-    if (aligningLatex) return;
-    if (alignmentTimer) clearTimeout(alignmentTimer);
-    let version = event.document.version;
-    let offsets: number[] = [];
-    let delta = 0;
-    for (let change of [...event.contentChanges].sort((a, b) => a.rangeOffset - b.rangeOffset)) {
-        let start = change.rangeOffset + delta;
-        offsets.push(start, start + change.text.length);
-        for (let match of change.text.matchAll(/\\begin\s*\{[^}]+\}/g)) {
-            offsets.push(start + match.index! + match[0].length);
+    const changes = [...event.contentChanges].sort((a, b) => a.rangeOffset - b.rangeOffset);
+    trackColumnRemovals(event, changes, ownEdit, previous);
+    if (ownEdit) return;
+
+    const pending = pendingAlignment;
+    cancelAlignment(); // also invalidates a font measurement already in flight
+    const targets = new Map<number, number>();
+    if (pending?.editor === editor && pending.version === document.version - 1) {
+        for (const [begin, offset] of pending.targets) {
+            const mapped = mapChangedOffset(begin, changes);
+            if (mapped !== undefined) targets.set(mapped, mapChangedOffset(offset, changes, true));
         }
+    }
+    const snapshot = getDocumentState(document);
+    function mark(offset: number) {
+        const context = snapshot.contextAt(offset);
+        const frame = context.currentEnvironmentFrame;
+        if (frame && !context.inMarkdownCode && !context.inVerbatimLikeEnvironment &&
+            isAlignmentEnvironment(frame.name)) {
+            targets.set(frame.beginStart, offset);
+        }
+    }
+    let delta = 0;
+    for (const change of changes) {
+        const start = change.rangeOffset + delta;
+        mark(start);
+        if (change.text.length) mark(start + change.text.length);
+        for (const match of change.text.matchAll(/\\begin\s*\{[^}]+\}/g)) mark(start + match.index! + match[0].length);
         delta += change.text.length - change.rangeLength;
     }
+    // A deliberate column removal belongs to its row, even if the next edit or the caret is elsewhere.
+    for (const [begin, removal] of pendingColumnRemovals.get(document)?.tokens || []) targets.set(begin, removal.offset);
+    if (!targets.size) return;
+    const request: AlignmentRequest = { editor, version: document.version, targets };
+    pendingAlignment = request;
+    const delay = alignmentConfig(document).get<number>('autoAlign.delayMs', 1200);
+    request.timer = setTimeout(() => flushAlignment(request),
+        Number.isFinite(delay) ? Math.max(300, Math.min(10000, delay)) : 1200);
+}
 
-    alignmentTimer = setTimeout(async () => {
-        alignmentTimer = undefined;
-        if (vscode.window.activeTextEditor != editor || editor.document.version != version ||
-            !isAutoAlignEnabled(editor.document)) return;
-        let snapshot = getDocumentState(editor.document);
-        let text = snapshot.text;
-        const removals = pendingColumnRemovals.get(editor.document)?.tokens || new Map<number, { id: number; offset: number }>();
-        for (const removal of removals.values()) offsets.push(removal.offset);
-        let options = getLatexContextOptions();
-        let alignmentEnvironments = new Set([
-            ...ALIGNMENT_SEPARATOR_ENVIRONMENTS,
-            ...(options.extraAlignmentEnvironments || []),
-        ]);
-        let environments = new Map<string, { offset: number; beginEnd: number; endStart: number; shrinkIncomplete: boolean }>();
-        for (let offset of offsets) {
-            let context = snapshot.contextAt(offset);
-            if (context.inMarkdownCode || context.inVerbatimLikeEnvironment) continue;
-            if (!context.environmentStack.some((name) => alignmentEnvironments.has(name))) continue;
-            let pair = snapshot.environmentPairAt(offset);
-            if (pair && alignmentEnvironments.has(pair.name)) {
-                const key = `${pair.beginStart}:${pair.endEnd}`;
-                environments.set(key, { offset, beginEnd: pair.beginEnd, endStart: pair.endStart,
-                    shrinkIncomplete: removals.has(pair.beginStart) });
-            }
+async function flushAlignment(request: AlignmentRequest) {
+    const { editor, version, targets } = request;
+    const document = editor.document;
+    const requestIsCurrent = () => pendingAlignment === request && vscode.window.activeTextEditor === editor &&
+        document.version === version && isAutoAlignEnabled(document);
+    try {
+        if (!requestIsCurrent()) return;
+        request.timer = undefined;
+        const snapshot = getDocumentState(document);
+        const text = snapshot.text;
+        const options = getLatexContextOptions();
+        const removals = pendingColumnRemovals.get(document)?.tokens;
+        const environments = [];
+        for (const [begin, offset] of targets) {
+            const context = snapshot.contextAt(offset);
+            if (context.inMarkdownCode || context.inVerbatimLikeEnvironment || context.currentEnvironmentFrame?.beginStart !== begin) continue;
+            const pair = snapshot.environmentPairAt(offset);
+            if (pair?.beginStart === begin && isAlignmentEnvironment(pair.name)) environments.push({ offset, pair, removal: removals?.get(begin) });
         }
-        if (!environments.size) return;
-        let requestIsCurrent = () => vscode.window.activeTextEditor == editor &&
-            editor.document.version == version && isAutoAlignEnabled(editor.document);
+        if (!environments.length) return;
         let font = vscode.workspace.getConfiguration('editor', {
             uri: editor.document.uri, languageId: editor.document.languageId,
         });
@@ -363,24 +369,19 @@ function scheduleAlignment(editor: vscode.TextEditor, event: vscode.TextDocument
             size: font.get<number>('fontSize', 14),
             weight: font.get<string>('fontWeight', 'normal'),
             letterSpacing: font.get<number>('letterSpacing', 0),
-        }, ' &' + [...environments.values()].map(({ beginEnd, endStart }) => text.slice(beginEnd, endStart)).join(''),
+        }, ' &' + environments.map(({ pair }) => text.slice(pair.beginEnd, pair.endStart)).join(''),
         requestIsCurrent);
         if (!requestIsCurrent()) return;
         let tabSize = typeof editor.options.tabSize == 'number' ? editor.options.tabSize : 4;
         let edits = new Map<number, TextEdit>();
-        const activeOffset = editor.document.offsetAt(editor.selection.active);
-        const activePair = snapshot.environmentPairAt(activeOffset);
         const consumed = new Set<number>();
-        for (let { offset, beginEnd, endStart, shrinkIncomplete } of environments.values()) {
-            const rowOffset = activeOffset >= beginEnd && activeOffset <= endStart && activePair?.beginEnd == beginEnd ? activeOffset : offset;
-            if (shrinkIncomplete) {
-                const pair = snapshot.environmentPairAt(offset);
-                const removal = pair && removals.get(pair.beginStart);
-                const structure = pair && getAlignmentStructure(text, pair, snapshot);
-                const row = removal && structure?.rows.find((row) => row.start <= removal.offset - structure.base && removal.offset - structure.base <= row.end);
-                if (structure?.closed && row?.valid && (row.content || !row.nonData)) consumed.add(removal!.id);
+        for (const { offset, pair, removal } of environments) {
+            if (removal) {
+                const structure = getAlignmentStructure(text, pair, snapshot);
+                const row = structure?.rows.find(row => row.start <= offset - structure.base && offset - structure.base <= row.end);
+                if (structure?.closed && row?.valid && (row.content || !row.nonData)) consumed.add(removal.id);
             }
-            for (let edit of getAutoAlignmentEdits(text, rowOffset, options, tabSize, characterWidths, snapshot, shrinkIncomplete)) {
+            for (const edit of getAutoAlignmentEdits(text, offset, options, tabSize, characterWidths, snapshot, !!removal)) {
                 edits.set(edit.start, edit);
             }
         }
@@ -397,33 +398,30 @@ function scheduleAlignment(editor: vscode.TextEditor, event: vscode.TextDocument
             anchor: mapAlignmentOffset(editor.document.offsetAt(selection.anchor), alignmentEdits),
             active: mapAlignmentOffset(editor.document.offsetAt(selection.active), alignmentEdits),
         }));
-        const request = cursorRequest;
-        aligningLatex = true;
-        applyingLatexEdit = true;
+        const selectionRequest = cursorRequest;
+        const write = { version: version + 1, edits };
+        alignmentWrites.set(document, write);
+        let applied = false;
         try {
-            let applied = await editor.edit((builder) => {
-                for (let edit of alignmentEdits) {
-                    builder.replace(new vscode.Range(
-                        editor.document.positionAt(edit.start),
-                        editor.document.positionAt(edit.end)
-                    ), edit.text);
+            applied = await editor.edit(builder => {
+                for (const edit of alignmentEdits) {
+                    builder.replace(new vscode.Range(document.positionAt(edit.start), document.positionAt(edit.end)), edit.text);
                 }
             }, { undoStopBefore: false, undoStopAfter: false });
-            if (applied) consumeRemovals();
-            if (applied && editor.document.version == version + 1 && cursorRequest == request &&
-                vscode.window.activeTextEditor == editor) {
-                editor.selections = selections.map((selection) => new vscode.Selection(
-                    editor.document.positionAt(selection.anchor),
-                    editor.document.positionAt(selection.active)
-                ));
-            }
-        } catch (error) {
-            console.error(error);
         } finally {
-            aligningLatex = false;
-            applyingLatexEdit = false;
+            if (!applied && alignmentWrites.get(document) === write) alignmentWrites.delete(document);
         }
-    }, 150);
+        if (applied) consumeRemovals();
+        if (applied && pendingAlignment === request && document.version === version + 1 && cursorRequest === selectionRequest &&
+            vscode.window.activeTextEditor === editor) {
+            editor.selections = selections.map(({ anchor, active }) => new vscode.Selection(
+                document.positionAt(anchor), document.positionAt(active)));
+        }
+    } catch (error) {
+        console.error(error);
+    } finally {
+        if (pendingAlignment === request) pendingAlignment = undefined;
+    }
 }
 
 function hasPendingColumnRemoval(editor: vscode.TextEditor, snapshot: LatexDocumentState, offset: number) {
@@ -948,9 +946,7 @@ export async function expandSnippet(
 }
 
 export function activate(context: vscode.ExtensionContext) {
-    context.subscriptions.push(new vscode.Disposable(() => {
-        if (alignmentTimer) clearTimeout(alignmentTimer);
-    }));
+    context.subscriptions.push(new vscode.Disposable(cancelAlignment));
     loadSnippets();
     if (vscode.window.activeTextEditor && isLatexLikeDocument(vscode.window.activeTextEditor.document)) {
         getDocumentState(vscode.window.activeTextEditor.document);
@@ -1014,8 +1010,6 @@ export function activate(context: vscode.ExtensionContext) {
             return smartEnter(editor);
         })
     );
-
-    context.subscriptions.push(vscode.commands.registerCommand('hsnips.pairedDelete', pairedDelete));
 
     context.subscriptions.push(
         vscode.commands.registerTextEditorCommand('hsnips.matrixTab', (editor) => {
@@ -1095,18 +1089,19 @@ export function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(
         vscode.workspace.onDidChangeTextDocument(async (e) => {
             const states = isLatexLikeDocument(e.document) ? updateDocumentState(e) : undefined;
+            const ownAlignment = takeAlignmentWrite(e);
             let activeEditor = vscode.window.activeTextEditor;
             try {
                 if (activeEditor && e.document == activeEditor.document) {
                     updateMathContext(activeEditor);
-                    scheduleAlignment(activeEditor, e, states?.previous);
+                    scheduleAlignment(activeEditor, e, states?.previous, ownAlignment);
                 }
 
                 if (SNIPPET_STACK.length && SNIPPET_STACK[0].editor.document == e.document) {
                     SNIPPET_STACK[0].update(e.contentChanges);
                 }
 
-                if (insertingSnippet || aligningLatex) return;
+                if (insertingSnippet || ownAlignment) return;
 
                 let mainChange = e.contentChanges[0];
 
@@ -1165,7 +1160,8 @@ export function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(vscode.workspace.onDidCloseTextDocument((document) => {
         documentStates.delete(document);
         pendingColumnRemovals.delete(document);
-        if (remainingCommandArguments?.document === document) remainingCommandArguments = undefined;
+        alignmentWrites.delete(document);
+        if (pendingAlignment?.editor.document === document) cancelAlignment();
     }));
 
     // Remove any stale snippet instances.
@@ -1178,7 +1174,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     context.subscriptions.push(
         vscode.window.onDidChangeActiveTextEditor((editor) => {
-            pairedDeleteProgress = undefined;
+            if (pendingAlignment && pendingAlignment.editor !== editor) cancelAlignment();
             pendingEnvironmentName = undefined;
             if (editor) {
                 if (isLatexLikeDocument(editor.document)) getDocumentState(editor.document);
@@ -1189,20 +1185,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     context.subscriptions.push(
         vscode.window.onDidChangeTextEditorSelection((e) => {
-            if (e.kind) {
-                cursorRequest++;
-                const pending = pairedDeleteProgress;
-                if (pending?.editor === e.textEditor) {
-                    const { boundary, direction } = pending.progress;
-                    const version = e.textEditor.document.version;
-                    const expected = version === pending.version ? (direction === 'left' ? boundary.end : boundary.start) :
-                        version === pending.version - 1 ? pending.previousCaret : undefined;
-                    if (e.selections.length !== 1 || !e.selections[0].isEmpty ||
-                        e.textEditor.document.offsetAt(e.selections[0].active) !== expected) {
-                        pairedDeleteProgress = undefined;
-                    }
-                }
-            }
+            if (e.kind) cursorRequest++;
             while (SNIPPET_STACK.length) {
                 if (e.selections.some((s) => SNIPPET_STACK[0].range.contains(s))) {
                     break;
@@ -1215,13 +1198,8 @@ export function activate(context: vscode.ExtensionContext) {
 
     context.subscriptions.push(
         vscode.workspace.onDidChangeConfiguration((event) => {
-            if (event.affectsConfiguration('hsnips.pairedDelete')) {
-                pairedDeleteProgress = undefined;
-                remainingCommandArguments = undefined;
-            }
-            if (event.affectsConfiguration('hsnips.autoAlign')) {
-                if (alignmentTimer) clearTimeout(alignmentTimer);
-                alignmentTimer = undefined;
+            if (event.affectsConfiguration('hsnips.autoAlign') || event.affectsConfiguration('hsnips.context')) {
+                cancelAlignment();
                 pendingColumnRemovals = new WeakMap();
             }
             if (event.affectsConfiguration('hsnips.context')) {
