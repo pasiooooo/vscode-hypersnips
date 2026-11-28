@@ -1,6 +1,5 @@
 import type { LatexDocumentSnapshot } from './latexDocumentState';
 import {
-  findLatexCommentStart,
   getLatexContext,
   LatexContextOptions,
   resolveLatexContextOptions,
@@ -13,17 +12,14 @@ import { AlignmentStructure, getAlignmentColumnEdits, getAlignmentStructure } fr
 interface Anchor {
   start: number;
   end: number;
-  symbol: string;
-  cell: number;
+  symbol: '&' | '\\\\';
 }
 
 interface AlignmentRow {
   start: number;
   source: string;
-  anchors: Anchor[];
-  cells: { operators: Anchor[]; separator?: Anchor }[];
+  separators: Anchor[];
   rowBreak?: Anchor;
-  comment?: Anchor;
   cursor: number;
   output: string;
   width: number;
@@ -76,7 +72,8 @@ function alignAnchors(
   ));
   entries.forEach(({ row, anchor }, index) => {
     let suffix = ' '.repeat(Math.max(0, Math.round(column - widths[index]))) + anchor.symbol;
-    if (anchor.symbol != '\\\\' && anchor.symbol != '%') suffix += ' ';
+    // The final separator of an unfinished row gets its trailing space when appending its suffix.
+    if (anchor.symbol === '&' && (row.rowBreak || anchor !== row.separators[row.separators.length - 1])) suffix += ' ';
     row.output += segments[index] + suffix;
     row.width = displayWidth(suffix, tabSize, characterWidths, widths[index]);
     row.cursor = anchor.end;
@@ -85,8 +82,8 @@ function alignAnchors(
 
 function whitespaceEdits(row: AlignmentRow): TextEdit[] {
   let suffix = row.source.slice(row.cursor);
-  if (!['\\\\', '%'].includes(row.anchors[row.anchors.length - 1].symbol)) {
-    suffix = suffix.replace(/^[ \t]+/, '');
+  if (!row.rowBreak && !/^[ \t]*%/.test(suffix)) {
+    suffix = ' ' + suffix.replace(/^[ \t]+/, '');
   }
   let formatted = row.output + suffix;
   let edits: TextEdit[] = [];
@@ -160,7 +157,6 @@ export function getAlignmentEdits(
   let nested = 0;
   let braces = 0;
   let brackets = 0;
-  let table = /^(?:tabular\*?|tabularx|longtable)$/.test(pair.name);
   let start = text.indexOf('\n', pair.beginEnd) + 1;
   if (!start) return [];
   while (start < pair.endStart) {
@@ -175,12 +171,11 @@ export function getAlignmentEdits(
     let source = text.slice(start, end);
     let line = sanitized.slice(start, end);
     let indent = source.match(/^[ \t]*/)![0];
-    let anchors: Anchor[] = [];
+    const separators: Anchor[] = [];
+    let rowBreak: Anchor | undefined;
     let skip = nested != 0 || braces != 0 || brackets != 0;
-    let cell = 0;
-    let inlineMath = false;
-    let displayMath = false;
-    let tokens = /\\(?:begin|end)\s*\{[^}]+\}|\\[a-zA-Z]+\*?|\\[^\r\n]|\$\$?|[{}\[\]&+=\-]/g;
+    let mathEnd: string | undefined;
+    let tokens = /\\(?:begin|end)\s*\{[^}]+\}|\\[a-zA-Z]+\*?|\\[^\r\n]|\$\$?|[{}\[\]&]/g;
     let token: RegExpExecArray | null;
     while ((token = tokens.exec(line)) !== null) {
       let symbol = token[0];
@@ -194,53 +189,30 @@ export function getAlignmentEdits(
         skip = true;
         break;
       } else if (nested == 0) {
-        if (symbol == '$') inlineMath = !inlineMath;
-        else if (symbol == '$$') displayMath = !displayMath;
-        else if (symbol == '\\(') inlineMath = true;
-        else if (symbol == '\\)') inlineMath = false;
-        else if (symbol == '\\[') displayMath = true;
-        else if (symbol == '\\]') displayMath = false;
+        if (mathEnd) {
+          if (symbol === mathEnd) mathEnd = undefined;
+        } else if (symbol === '$' || symbol === '$$' || symbol === '\\(' || symbol === '\\[') {
+          mathEnd = symbol === '\\(' ? '\\)' : symbol === '\\[' ? '\\]' : symbol;
+        }
         else if (symbol == '{') braces++;
         else if (symbol == '}') braces--;
         else if (symbol == '[') brackets++;
         else if (symbol == ']') brackets--;
         else if (braces == 0 && brackets == 0) {
-          if ((inlineMath || displayMath) && (symbol == '&' || symbol == '\\\\')) continue;
-          if (symbol == '\\\\') {
-            if (!/^\*?(?:\[[^\]]*\])?\s*$/.test(line.slice(tokens.lastIndex))) {
-              skip = true;
-              break;
-            }
-          } else if (symbol != '&') {
-            if (displayMath || (table && !inlineMath) || !/^[+=-]$/.test(symbol)) continue;
-            // Signs in exponents, subscripts and unary expressions are not alignment points.
-            if (symbol != '=' && (/[+=\-*/(^_&$]$/.test(line.slice(0, token.index).trimEnd()) ||
-                !line.slice(indent.length, token.index).trim())) continue;
+          if (symbol === '&') {
+            separators.push({ start: token.index, end: tokens.lastIndex, symbol });
+          } else if (symbol === '\\\\') {
+            // Only a row terminator is a stop; its star, spacing argument and comment stay verbatim.
+            if (/^\*?(?:\[[^\]]*\])?\s*$/.test(line.slice(tokens.lastIndex))) {
+              rowBreak = { start: token.index, end: tokens.lastIndex, symbol };
+            } else skip = true;
+            break;
           }
-          anchors.push({ start: token.index, end: tokens.lastIndex, symbol, cell });
-          if (symbol == '&') cell++;
-          if (symbol == '\\\\') break;
         }
       }
     }
-    let comment = findLatexCommentStart(source);
-    if (comment != -1 && line.slice(0, comment).trim()) {
-      anchors.push({ start: comment, end: comment + 1, symbol: '%', cell });
-    }
-    if (!skip && braces == 0 && brackets == 0 && anchors.length) {
-      let cells: AlignmentRow['cells'] = [];
-      let rowBreak: Anchor | undefined;
-      let comment: Anchor | undefined;
-      for (let anchor of anchors) {
-        if (anchor.symbol == '\\\\') rowBreak = anchor;
-        else if (anchor.symbol == '%') comment = anchor;
-        else {
-          let entry = cells[anchor.cell] ||= { operators: [] };
-          if (anchor.symbol == '&') entry.separator = anchor;
-          else entry.operators.push(anchor);
-        }
-      }
-      rows.push({ start, source, anchors, cells, rowBreak, comment,
+    if (!skip && braces == 0 && brackets == 0 && (separators.length || rowBreak)) {
+      rows.push({ start, source, separators, rowBreak,
         cursor: indent.length, output: indent, width: displayWidth(indent, tabSize, characterWidths) });
     }
     start = end + 1;
@@ -248,40 +220,22 @@ export function getAlignmentEdits(
   if (!rows.length) return [];
 
   // Padding before an empty first cell is not document indentation.
-  const dataRows = rows.filter((row) => row.cells.length || row.rowBreak);
-  if (dataRows.length) {
-    const contentRows = dataRows.filter((row) => row.source.slice(row.cursor, row.anchors[0].start).trim());
-    const base = (contentRows.length ? contentRows : dataRows).reduce((a, b) => a.width <= b.width ? a : b);
-    const indent = base.source.slice(0, base.cursor);
-    const indentWidth = base.width;
-    for (const row of dataRows) {
-      row.output = indent;
-      row.width = indentWidth;
-    }
+  const contentRows = rows.filter(row => row.source.slice(row.cursor, (row.separators[0] ?? row.rowBreak!).start).trim());
+  const base = (contentRows.length ? contentRows : rows).reduce((a, b) => a.width <= b.width ? a : b);
+  const indent = base.source.slice(0, base.cursor);
+  for (const row of rows) {
+    row.output = indent;
+    row.width = base.width;
   }
 
-  let cellCount = Math.max(...rows.map((row) => row.anchors[row.anchors.length - 1].cell));
-  for (let cell = 0; cell <= cellCount; cell++) {
-    let groups = new Map<string, { row: AlignmentRow; operators: Anchor[] }[]>();
-    for (let row of rows) {
-      let operators = row.cells[cell]?.operators || [];
-      let signature = operators.map((a) => a.symbol == '=' ? '=' : '+-').join(',');
-      if (!groups.has(signature)) groups.set(signature, []);
-      groups.get(signature)!.push({ row, operators });
-    }
-    for (let group of groups.values()) {
-      for (let index = 0; index < group[0].operators.length; index++) {
-        alignAnchors(group.map(({ row, operators }) => ({ row, anchor: operators[index] })), tabSize, characterWidths);
-      }
-    }
+  const separatorCount = rows.reduce((max, row) => Math.max(max, row.separators.length), 0);
+  for (let cell = 0; cell < separatorCount; cell++) {
     alignAnchors(rows.flatMap((row) => {
-      let anchor = row.cells[cell]?.separator;
+      const anchor = row.separators[cell];
       return anchor ? [{ row, anchor }] : [];
     }), tabSize, characterWidths);
   }
   alignAnchors(rows.flatMap((row) => row.rowBreak ? [{ row, anchor: row.rowBreak }] : []),
-    tabSize, characterWidths);
-  alignAnchors(rows.flatMap((row) => row.comment ? [{ row, anchor: row.comment }] : []),
     tabSize, characterWidths);
   return rows.flatMap(whitespaceEdits);
 }

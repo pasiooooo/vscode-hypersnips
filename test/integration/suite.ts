@@ -111,6 +111,31 @@ export async function run() {
     await vscode.commands.executeCommand('undo');
     await until(() => editor.document.getText() === before, 'live column synchronization joins the triggering edit undo');
   });
+  for (const [name, args, first, second] of [
+    ['tabular', '{ll}', String.raw`\(M_w = \frac{2}{3}\log_{10} M_0 - 6.07\)`, String.raw`\(M_L  = \log_{10} A - \log_{10} A_0(\Delta)\)`],
+    ['align', '', 'a=b-c', 'longer  =x+y'], ['pmatrix', '', 'a+b=c', 'long-x  =y'],
+    ['dcases*', '', 'pre-test id=42', 'long-prefix id=11'],
+  ]) {
+    await test(name + ': idle alignment and Enter preserve cell content and trailing comments', async () => {
+      const editor = await openMarked(`\\begin{${name}}${args}\n  a|&${first} \\\\    % keep\n  longest&${second} \\\\\n\\end{${name}}`);
+      const line = (n: number) => editor.document.lineAt(n).text;
+      const checkContent = () => {
+        assert.ok(line(1).includes(first) && line(2).includes(second));
+        assert.ok(line(1).endsWith('\\\\    % keep'));
+      };
+      await configure(true);
+      await type('x');
+      await until(() => line(1).includes('ax') && line(1).indexOf('&') === line(2).indexOf('&') &&
+        line(1).lastIndexOf('\\\\') === line(2).lastIndexOf('\\\\'), 'align structural anchors after typing');
+      checkContent();
+      const end = editor.document.lineAt(2).range.end;
+      editor.selection = new vscode.Selection(end, end);
+      await vscode.commands.executeCommand('hsnips.smartEnter');
+      await until(() => editor.document.lineCount === 5 && line(3).trim() === '&' &&
+        line(3).indexOf('&') === line(1).indexOf('&'), 'align the new row after Enter');
+      checkContent();
+    });
+  }
   await test('deleting a trailing empty column shrinks peers and remains undoable', async () => {
     const editor = await openMarked('\\begin{tabular}{lll}\n  a & b & \\\\\n  c & d &| \\\\\n\\end{tabular}');
     const before = editor.document.getText();
