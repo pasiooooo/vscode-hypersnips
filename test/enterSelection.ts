@@ -13,8 +13,8 @@ async function check(kind: 'direct' | 'recovery', interaction: 'none' | 'typing'
   let reveals = 0;
   let selectionChanged: ((event: { textEditor: typeof editor; selections: Selection[]; kind: number | undefined }) => void) | undefined;
   let editOptions: { undoStopBefore: boolean; undoStopAfter: boolean } | undefined;
-  const afterEnter = '\\begin{tabular}{lcl}\n a & b & c \\\\\n d & & \\\\\n \n\\end{tabular}';
-  const caret = afterEnter.indexOf('\n\\end{tabular}');
+  const afterEnter = '\\begin{tabular}{lcl}\n a & b & c \\\\\n d & & \\\\\n  & & \n\\end{tabular}';
+  const caret = afterEnter.indexOf('\n  & &') + 2;
   const previous = new LatexDocumentState(before, 1);
   const current = new LatexDocumentState(text, kind === 'recovery' ? 2 : 1);
   class Range { constructor(public start: number, public end: number) {} }
@@ -40,7 +40,8 @@ async function check(kind: 'direct' | 'recovery', interaction: 'none' | 'typing'
       callback({ replace: (range, value) => edits.push({ start: range.start, end: range.end, text: value }) });
       text = latexEdit.applyTextEditsToString(text, edits);
       document.version++;
-      editor.selection = new Selection(caret, caret);
+      const nativeCaret = text.indexOf('\n\\end{tabular}');
+      editor.selection = new Selection(nativeCaret, nativeCaret);
       selectionChanged!({ textEditor: editor, selections: editor.selections, kind: undefined });
       // The document change can arrive before the edit acknowledgement.
       return await new Promise<boolean>(resolve => { finish = resolve; });
@@ -88,7 +89,7 @@ async function check(kind: 'direct' | 'recovery', interaction: 'none' | 'typing'
     editor.selection = new Selection(0, 0);
     selectionChanged!({ textEditor: editor, selections: editor.selections, kind: interaction === 'moveMouse' ? 2 : 1 });
   }
-  const expectedCaret = editor.selection.active, expectedText = text;
+  const expectedCaret = interaction === 'none' ? caret : editor.selection.active, expectedText = text;
   finish!(true);
   await running;
   assert.equal(text, expectedText);

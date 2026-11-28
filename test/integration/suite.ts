@@ -420,13 +420,33 @@ export async function run() {
     await type('q');
     await until(() => editor.document.lineAt(2).text.startsWith('  xzq '), 'typing continues next to its content');
   });
+  for (const command of ['hsnips.smartEnter', 'type']) {
+    await test(command + ' aligns the table and new cell stops immediately, regardless of idle delay', async () => {
+      const editor = await openMarked('\\begin{tabular}{lcr}\n  name    & city  & count \\\\\n  x&y&z \\\\|\n\\end{tabular}');
+      const before = editor.document.getText();
+      const config = vscode.workspace.getConfiguration('hsnips');
+      await config.update('autoAlign.delayMs', 10000, vscode.ConfigurationTarget.Workspace);
+      try {
+        await configure(true);
+        await vscode.commands.executeCommand(command, ...(command === 'type' ? [{ text: '\n' }] : []));
+        const expected = '\\begin{tabular}{lcr}\n  name & city & count \\\\\n  x    & y    & z     \\\\\n       &      & \n\\end{tabular}';
+        await until(() => editor.document.getText() === expected && editor.selection.active.line === 3 &&
+          editor.selection.active.character === 2, 'whole table aligned with first-cell caret before the 10 s timer', 4000);
+        await vscode.commands.executeCommand('hsnips.smartTab');
+        await until(() => editor.selection.active.character === 9, 'Tab reuses the aligned first separator');
+        assert.strictEqual(editor.document.getText(), expected);
+        await vscode.commands.executeCommand('undo');
+        await until(() => editor.document.getText() === before, 'one undo removes the new row and reverses alignment');
+      } finally { await config.update('autoAlign.delayMs', undefined, vscode.ConfigurationTarget.Workspace); }
+    });
+  }
   for (const [command, eol] of [['hsnips.smartEnter', '\n'], ['type', '\n'], ['hsnips.smartEnter', '\r\n'], ['type', '\r\n']]) {
     await test(command + (eol === '\r\n' ? ' CRLF' : ' LF') + ' completes columns, grows declaration and preserves undo', async () => {
       const editor = await openMarked('\\begin{tabular}{lc}\n  a & b & c \\\\\n  d|\n\\end{tabular}'.replace(/\n/g, eol));
       const before = editor.document.getText();
       await configure(true);
       await vscode.commands.executeCommand(command, ...(command === 'type' ? [{ text: '\n' }] : []));
-      const expected = '\\begin{tabular}{lcl}\n  a & b & c \\\\\n  d & & \\\\\n  \n\\end{tabular}'.replace(/\n/g, eol);
+      const expected = '\\begin{tabular}{lcl}\n  a & b & c \\\\\n  d & & \\\\\n    &   & \n\\end{tabular}'.replace(/\n/g, eol);
       const withoutPadding = (text: string) => text.replace(/[ \t]/g, '');
       await until(() => withoutPadding(editor.document.getText()) === withoutPadding(expected), 'row and declaration completion');
       await delay(400);
@@ -436,7 +456,7 @@ export async function run() {
       const after = editor.document.getText();
       await type('next');
       try {
-        await until(() => editor.document.lineAt(3).text.trim() === 'next', 'typing on the new row');
+        await until(() => withoutPadding(editor.document.lineAt(3).text) === 'next&&', 'typing in the first new cell');
       } catch (error) {
         console.error('Enter typing evidence: ' + JSON.stringify({ command, eol, after, actual: editor.document.getText(),
           selection: editor.selection, version: editor.document.version }));
@@ -467,7 +487,7 @@ export async function run() {
     await editor.edit(builder => builder.setEndOfLine(vscode.EndOfLine.CRLF));
     await configure(true);
     await vscode.commands.executeCommand('hsnips.smartEnter');
-    await until(() => editor.document.getText() === '\\begin{tabular}{lc}a & \\\\\r\n', 'first CRLF Enter completion');
+    await until(() => editor.document.getText() === '\\begin{tabular}{lc}a & \\\\\r\n & ', 'first CRLF Enter completion');
     assert.equal(editor.selection.active.line, 1);
     assert.equal(editor.selection.active.character, 0);
   });
@@ -485,11 +505,11 @@ export async function run() {
     const before = editor.document.getText();
     await configure(true);
     await vscode.commands.executeCommand('hsnips.smartEnter');
-    const after = '\\begin{tabular}{cc}\n  a & \\\\\n  \n\\end{tabular}';
+    const after = '\\begin{tabular}{cc}\n  a & \\\\\n    & \n\\end{tabular}';
     await until(() => editor.document.getText() === after, 'single-row Enter completion');
     await delay(400);
     await type('next');
-    await until(() => editor.document.lineAt(2).text.trim() === 'next', 'typing after a no-op alignment');
+    await until(() => editor.document.lineAt(2).text.replace(/[ \t]/g, '') === 'next&', 'typing in first cell after a no-op alignment');
     await vscode.commands.executeCommand('undo');
     await until(() => editor.document.getText() === after, 'typing undo leaves the completed Enter');
     await vscode.commands.executeCommand('undo');
@@ -562,7 +582,7 @@ export async function run() {
     const source = '\\begin{tabular}{lc}\n a|&b \\\\\n longer&cd \\\\\n\\end{tabular}';
     const editor = await openMarked(source);
     const config = vscode.workspace.getConfiguration('hsnips');
-    assert.strictEqual(config.inspect<number>('autoAlign.delayMs')?.defaultValue, 1200);
+    assert.strictEqual(config.inspect<number>('autoAlign.delayMs')?.defaultValue, 500);
     const idle = 900;
     await config.update('autoAlign.delayMs', idle, vscode.ConfigurationTarget.Workspace);
     try {
