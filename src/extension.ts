@@ -19,6 +19,7 @@ import {
     shouldInsertAlignmentSeparator,
     ALIGNMENT_SEPARATOR_ENVIRONMENTS,
     LatexContextOptions,
+    SmartEnterPlan,
     TextEdit,
 } from './latexEdit';
 import {
@@ -69,7 +70,10 @@ interface AlignmentRequest {
     timer?: ReturnType<typeof setTimeout>;
 }
 let pendingAlignment: AlignmentRequest | undefined;
-const alignmentWrites = new WeakMap<vscode.TextDocument, { version: number; edits: Map<number, TextEdit> }>();
+const DEFAULT_ALIGNMENT_DELAY_MS = 500;
+interface ExpectedWrite { version: number; edits: Map<number, TextEdit> }
+const alignmentWrites = new WeakMap<vscode.TextDocument, ExpectedWrite>();
+const enterWrites = new WeakMap<vscode.TextDocument, ExpectedWrite & { caretReady: Promise<void> }>();
 let cursorRequest = 0;
 let columnRemovalSequence = 0;
 let pendingColumnRemovals = new WeakMap<vscode.TextDocument, {
@@ -281,19 +285,19 @@ function trackColumnRemovals(event: vscode.TextDocumentChangeEvent, changes: rea
     else pendingColumnRemovals.delete(event.document);
 }
 
-function takeAlignmentWrite(event: vscode.TextDocumentChangeEvent) {
-    const write = alignmentWrites.get(event.document);
-    if (!write || !event.contentChanges.length) return false;
-    alignmentWrites.delete(event.document);
-    return !event.reason && write.version === event.document.version && write.edits.size === event.contentChanges.length &&
+function takeMatchingWrite<T extends ExpectedWrite>(writes: WeakMap<vscode.TextDocument, T>, event: vscode.TextDocumentChangeEvent) {
+    const write = writes.get(event.document);
+    if (!write || !event.contentChanges.length) return;
+    writes.delete(event.document);
+    if (!event.reason && write.version === event.document.version && write.edits.size === event.contentChanges.length &&
         event.contentChanges.every(({ rangeOffset, rangeLength, text }) => {
             const edit = write.edits.get(rangeOffset);
             return edit && edit.end - edit.start === rangeLength && edit.text === text;
-        });
+        })) return write;
 }
 
 function scheduleAlignment(editor: vscode.TextEditor, event: vscode.TextDocumentChangeEvent, previous?: LatexDocumentState,
-    ownEdit = takeAlignmentWrite(event)) {
+    ownEdit = !!takeMatchingWrite(alignmentWrites, event), enter = takeMatchingWrite(enterWrites, event), nativeEnter = false) {
     const document = event.document;
     if (!event.contentChanges.length) return; // e.g. dirty-state notifications are not edits
     if (event.reason || !isLatexLikeDocument(document) || !isAutoAlignEnabled(document)) {
@@ -302,7 +306,7 @@ function scheduleAlignment(editor: vscode.TextEditor, event: vscode.TextDocument
         return;
     }
     const changes = [...event.contentChanges].sort((a, b) => a.rangeOffset - b.rangeOffset);
-    trackColumnRemovals(event, changes, ownEdit, previous);
+    trackColumnRemovals(event, changes, ownEdit || !!enter, previous);
     if (ownEdit) return;
 
     const pending = pendingAlignment;
@@ -315,12 +319,14 @@ function scheduleAlignment(editor: vscode.TextEditor, event: vscode.TextDocument
         }
     }
     const snapshot = getDocumentState(document);
+    let touchedEnvironment = false;
     function mark(offset: number) {
         const context = snapshot.contextAt(offset);
         const frame = context.currentEnvironmentFrame;
         if (frame && !context.inMarkdownCode && !context.inVerbatimLikeEnvironment &&
             isAlignmentEnvironment(frame.name)) {
             targets.set(frame.beginStart, offset);
+            touchedEnvironment = true;
         }
     }
     let delta = 0;
@@ -336,9 +342,17 @@ function scheduleAlignment(editor: vscode.TextEditor, event: vscode.TextDocument
     if (!targets.size) return;
     const request: AlignmentRequest = { editor, version: document.version, targets };
     pendingAlignment = request;
-    const delay = alignmentConfig(document).get<number>('autoAlign.delayMs', 1200);
-    request.timer = setTimeout(() => flushAlignment(request),
-        Number.isFinite(delay) ? Math.max(300, Math.min(10000, delay)) : 1200);
+    // A managed Enter can write several ranges, or only '&' when recovering a native newline.
+    // Never race its first-cell caret restoration. A new keystroke invalidates this request as usual.
+    if (touchedEnvironment && enter) {
+        void enter.caretReady.then(() => flushAlignment(request));
+    } else if (touchedEnvironment && nativeEnter) {
+        return request; // the event handler flushes after native Enter recovery (if still current)
+    } else {
+        const delay = alignmentConfig(document).get<number>('autoAlign.delayMs', DEFAULT_ALIGNMENT_DELAY_MS);
+        request.timer = setTimeout(() => flushAlignment(request),
+            Number.isFinite(delay) ? Math.max(300, Math.min(10000, delay)) : DEFAULT_ALIGNMENT_DELAY_MS);
+    }
 }
 
 async function flushAlignment(request: AlignmentRequest) {
@@ -429,6 +443,30 @@ function hasPendingColumnRemoval(editor: vscode.TextEditor, snapshot: LatexDocum
     return Boolean(frame && pendingColumnRemovals.get(editor.document)?.tokens.has(frame.beginStart));
 }
 
+async function applyEnterPlan(editor: vscode.TextEditor, version: number, plan: SmartEnterPlan,
+    autoAlign: boolean, undoStopBefore: boolean) {
+    const document = editor.document;
+    const selectionRequest = cursorRequest;
+    let signalCaret: (() => void) | undefined;
+    const write = autoAlign ? { version: version + 1, edits: new Map(plan.edits.map(edit => [edit.start, edit])),
+        caretReady: new Promise<void>(resolve => { signalCaret = resolve; }) } : undefined;
+    if (write) enterWrites.set(document, write);
+    let applied = false;
+    try {
+        applied = await applyEdits(editor, plan.edits, undoStopBefore, !autoAlign);
+        if (applied && plan.cursorOffset !== undefined && document.version === version + 1 &&
+            cursorRequest === selectionRequest && vscode.window.activeTextEditor === editor) {
+            const position = document.positionAt(plan.cursorOffset);
+            editor.selection = new vscode.Selection(position, position);
+            editor.revealRange(new vscode.Range(position, position));
+        }
+        return applied;
+    } finally {
+        if (!applied && write && enterWrites.get(document) === write) enterWrites.delete(document);
+        signalCaret?.();
+    }
+}
+
 async function smartEnter(editor: vscode.TextEditor) {
     if (editor.selections.length != 1 || !editor.selection.isEmpty) {
         await typeText('\n');
@@ -448,15 +486,7 @@ async function smartEnter(editor: vscode.TextEditor) {
         return;
     }
 
-    // Leave this undo step open for the pending whitespace alignment.
-    const request = cursorRequest;
-    let inserted = await applyEdits(editor, plan.edits, true, !autoAlign);
-    if (inserted && editor.document.version == snapshot.version + 1 && cursorRequest == request &&
-        vscode.window.activeTextEditor == editor) {
-        let newPosition = editor.document.positionAt(plan.cursorOffset as number);
-        editor.selection = new vscode.Selection(newPosition, newPosition);
-        editor.revealRange(new vscode.Range(newPosition, newPosition));
-    }
+    await applyEnterPlan(editor, snapshot.version, plan, autoAlign, true);
 }
 
 function isPlainEnterChange(change: vscode.TextDocumentContentChangeEvent) {
@@ -491,16 +521,7 @@ async function recoverSmartEnterAfterPlainEnter(
         return false;
     }
 
-    const request = cursorRequest;
-    let inserted = await applyEdits(editor, plan.edits, false, !autoAlign);
-    if (inserted && typeof plan.cursorOffset == 'number' && editor.document.version == current.version + 1 &&
-        cursorRequest == request && vscode.window.activeTextEditor == editor) {
-        let newPosition = editor.document.positionAt(plan.cursorOffset);
-        editor.selection = new vscode.Selection(newPosition, newPosition);
-        editor.revealRange(new vscode.Range(newPosition, newPosition));
-    }
-
-    return inserted;
+    return applyEnterPlan(editor, current.version, plan, autoAlign, false);
 }
 
 async function recoverEnvironmentNameSyncAfterChange(
@@ -1089,19 +1110,23 @@ export function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(
         vscode.workspace.onDidChangeTextDocument(async (e) => {
             const states = isLatexLikeDocument(e.document) ? updateDocumentState(e) : undefined;
-            const ownAlignment = takeAlignmentWrite(e);
+            const ownAlignment = !!takeMatchingWrite(alignmentWrites, e);
+            const enter = takeMatchingWrite(enterWrites, e);
+            const nativeEnter = !enter && !ownAlignment && !applyingLatexEdit && !insertingSnippet && !e.reason &&
+                e.contentChanges.length > 0 && e.contentChanges.every(change => /^\r?\n[ \t]*$/.test(change.text));
+            let newlineAlignment: AlignmentRequest | undefined;
             let activeEditor = vscode.window.activeTextEditor;
             try {
                 if (activeEditor && e.document == activeEditor.document) {
                     updateMathContext(activeEditor);
-                    scheduleAlignment(activeEditor, e, states?.previous, ownAlignment);
+                    newlineAlignment = scheduleAlignment(activeEditor, e, states?.previous, ownAlignment, enter, nativeEnter);
                 }
 
                 if (SNIPPET_STACK.length && SNIPPET_STACK[0].editor.document == e.document) {
                     SNIPPET_STACK[0].update(e.contentChanges);
                 }
 
-                if (insertingSnippet || ownAlignment) return;
+                if (insertingSnippet || ownAlignment || enter) return;
 
                 let mainChange = e.contentChanges[0];
 
@@ -1122,13 +1147,12 @@ export function activate(context: vscode.ExtensionContext) {
                     return;
                 }
 
-                if (activeEditor && e.document == activeEditor.document && isPlainEnterChange(mainChange)) {
-                    if (e.reason) return;
-                    void recoverSmartEnterAfterPlainEnter(
-                        activeEditor, mainChange,
-                        e.contentChanges.length == 1 ? states?.previous : undefined,
-                        states?.current ?? getDocumentState(e.document)
-                    ).then(undefined, console.error);
+                if (activeEditor && e.document === activeEditor.document && (nativeEnter || isPlainEnterChange(mainChange))) {
+                    if (nativeEnter && e.contentChanges.length === 1 && isPlainEnterChange(mainChange)) {
+                        await recoverSmartEnterAfterPlainEnter(
+                            activeEditor, mainChange, states?.previous, states?.current ?? getDocumentState(e.document)
+                        );
+                    }
                     return;
                 }
 
@@ -1153,6 +1177,8 @@ export function activate(context: vscode.ExtensionContext) {
                 }
             } catch (error) {
                 console.error(error);
+            } finally {
+                if (newlineAlignment && pendingAlignment === newlineAlignment) void flushAlignment(newlineAlignment);
             }
         })
     );
@@ -1161,6 +1187,7 @@ export function activate(context: vscode.ExtensionContext) {
         documentStates.delete(document);
         pendingColumnRemovals.delete(document);
         alignmentWrites.delete(document);
+        enterWrites.delete(document);
         if (pendingAlignment?.editor.document === document) cancelAlignment();
     }));
 

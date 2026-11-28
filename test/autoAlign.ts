@@ -93,7 +93,7 @@ export async function testAutoAlignSetting() {
   assert.strictEqual(measurements, 0);
   enabled = true;
   await change!(event);
-  assert.strictEqual(scheduledDelay, 1200, 'normal pauses between keystrokes must not format the table');
+  assert.strictEqual(scheduledDelay, 500, 'ordinary typing uses the default 500 ms idle interval');
   const obsolete = timer!;
   configuredDelay = 2400;
   text = text.slice(0, cursor) + 'ab' + text.slice(cursor);

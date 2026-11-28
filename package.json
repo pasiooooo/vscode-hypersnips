@@ -3,7 +3,7 @@
 	"displayName": "vscode-hypersnips",
 	"description": "Programmable LaTeX snippets, smart alignment, and snippet management for VS Code.",
 	"icon": "images/vscode-hypersnips.png",
-	"version": "0.2.3",
+	"version": "0.2.4",
 	"publisher": "pasiooooo",
 	"author": "pasiooooo",
 	"homepage": "https://github.com/pasiooooo/vscode-hypersnips#readme",
@@ -58,15 +58,15 @@
 						"type": "boolean",
 						"default": true,
 						"scope": "language-overridable",
-						"description": "Align LaTeX columns, operators, row breaks, and comments after you pause typing. Synchronize trailing empty columns and supported table column specifications while preserving occupied cells and handwritten multiline layout; new columns use l. Disable to keep manually entered spacing and column counts."
+						"description": "Align LaTeX columns, operators, row breaks, and comments on Enter or after a typing pause. Enter also seeds the new row with empty cells. Disable to keep manually entered spacing and column counts."
 					},
 					"hsnips.autoAlign.delayMs": {
 						"type": "integer",
-						"default": 1200,
+						"default": 500,
 						"minimum": 300,
 						"maximum": 10000,
 						"scope": "language-overridable",
-						"description": "Milliseconds to wait after the last edit before automatically aligning LaTeX environments. Smart Tab and Enter still respond immediately."
+						"description": "Milliseconds of inactivity before automatically aligning edited LaTeX environments. Enter aligns immediately regardless of this delay."
 					},
 					"hsnips.multiLineContext": {
 						"type": "number",

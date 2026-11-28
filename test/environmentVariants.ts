@@ -110,7 +110,8 @@ for (const name of alignment) {
     const plan = getSmartEnterPlan(text, offset, {}, snapshot, true);
     assert.ok(plan.handled, name);
     assert.equal(applyTextEditsToString(text, plan.edits),
-      fixture(name, 'a' + ' &'.repeat((expected || 1) - 1) + ' \\\\\n'), `${name}: Enter completion`);
+      fixture(name, 'a' + ' &'.repeat((expected || 1) - 1) + ' \\\\\n' +
+        (expected && expected > 1 ? ' &'.repeat(expected - 1) + ' ' : '')), `${name}: Enter completion`);
   }
 }
 

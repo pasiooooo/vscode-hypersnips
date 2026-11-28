@@ -1,5 +1,5 @@
 import type { LatexDocumentSnapshot } from './latexDocumentState';
-import { getAlignmentColumnCompletion, getAlignmentStructure } from './latexColumns';
+import { getAlignmentColumnCompletion, getAlignmentStructure, getNewAlignmentRow } from './latexColumns';
 import {
   findInlineLatexLiteralEnd,
   findLatexCommentStart,
@@ -133,31 +133,57 @@ export function getSmartEnterPlan(
     return { handled: false, edits: [] };
   }
 
-  if (line.substring(column, formulaLimit).trim().length > 0) {
+  const frame = context.currentEnvironmentFrame;
+  const complete = completeAlignmentColumns && context.canSmartTab && frame &&
+    resolveLatexContextOptions(options).alignmentEnvironments.includes(frame.name);
+  const tail = line.slice(column, formulaLimit).trim();
+  // Empty cells to the right are part of the row scaffold; never jump over actual cell contents.
+  if (tail && !(complete && /^(?:&[ \t]*)*(?:(?:\\\\|\\tabularnewline)\*?(?:\[[^\]]*\])?)?$/.test(tail))) {
     return { handled: false, edits: [] };
   }
 
   let indent = getLineIndent(line);
   let formulaEnd = line.substring(0, formulaLimit).replace(/\s+$/, '').length;
   const existingBreak = line.slice(0, formulaEnd).match(/(?:\\\\|\\tabularnewline)\*?(?:\[[^\]]*\])?$/);
-  const frame = context.currentEnvironmentFrame;
+  let cells = '';
   let missing = 0;
   let columnSpecEdit: TextEdit | undefined;
-  if (completeAlignmentColumns && context.canSmartTab && frame &&
-      resolveLatexContextOptions(options).alignmentEnvironments.includes(frame.name)) {
+  if (complete) {
     const bodyEnd = existingBreak ? line.slice(0, existingBreak.index).trimEnd().length : formulaEnd;
     if (['\\]', '\\)', '$', '$$'].includes(line.slice(0, formulaLimit).trim())) return { handled: false, edits: [] };
     const structure = getAlignmentStructure(text, frame, snapshot);
     const position = lineBounds.start + bodyEnd - frame.beginEnd;
     const row = structure?.rows.find((row) => row.start <= position && position <= row.end);
+    if (structure && position >= 0 && position <= structure.declared.start) return { handled: false, edits: [] };
+    if (tail) {
+      const right = line.slice(column, existingBreak?.index ?? formulaLimit);
+      const from = offset - frame.beginEnd;
+      const separators = row?.separators.filter(s => from <= s.start && s.start < from + right.length);
+      if (separators?.length !== (right.match(/&/g)?.length || 0)) return { handled: false, edits: [] };
+      if (column < indent.length) indent = indent.slice(0, column);
+    }
     if (row && (frame.beginEnd + (row.complete ? row.end : row.bodyEnd) > lineBounds.end ||
         (!existingBreak && row.dataStart !== undefined && frame.beginEnd + row.dataStart < lineBounds.start))) {
       return { handled: false, edits: [] };
     }
-    ({ missing, columnSpecEdit } = getAlignmentColumnCompletion(text, lineBounds.start + bodyEnd, frame, snapshot, structure, shrinkAlignmentColumns));
+    if (structure) {
+      const completion = getAlignmentColumnCompletion(text, lineBounds.start + bodyEnd, frame, snapshot, structure, shrinkAlignmentColumns);
+      ({ missing, columnSpecEdit } = completion);
+      if (row?.valid && completion.nextRowColumns && completion.nextRowColumns > 1 &&
+          (!existingBreak || (row.complete && frame.beginEnd + row.end === lineBounds.start + existingBreak.index!))) {
+        ({ indent, cells } = getNewAlignmentRow(text, structure, row, completion.nextRowColumns, indent, lineBounds.end));
+      }
+    }
   }
+  if (tail && !cells) return { handled: false, edits: [] };
+  const newLine = newline + indent;
   if (completeAlignmentColumns && existingBreak) {
-    if (!missing && !columnSpecEdit) return { handled: false, edits: [] };
+    if (!missing && !columnSpecEdit) {
+      if (!cells) return { handled: false, edits: [] };
+      // The existing terminator (including optional spacing) and its comment need no edits.
+      return { handled: true, edits: [{ start: lineBounds.end, end: lineBounds.end, text: newLine + cells }],
+        cursorOffset: lineBounds.end + newLine.length };
+    }
     formulaEnd = line.slice(0, existingBreak.index).trimEnd().length;
   } else if (!shouldAppendMathLineBreak(line)) {
     return { handled: false, edits: [] };
@@ -169,10 +195,10 @@ export function getSmartEnterPlan(
 
   if (commentStart == -1) {
     let replaceStart = lineBounds.start + formulaEnd;
-    let insertText = completedBreak + newline + indent;
+    let insertText = completedBreak + newLine;
     return {
       handled: true,
-      edits: [...declarationEdits, { start: replaceStart, end: lineBounds.end, text: insertText }],
+      edits: [...declarationEdits, { start: replaceStart, end: lineBounds.end, text: insertText + cells }],
       cursorOffset: replaceStart + insertText.length + declarationDelta,
     };
   }
@@ -180,16 +206,15 @@ export function getSmartEnterPlan(
   let replaceStart = lineBounds.start + formulaEnd;
   let replaceEnd = lineBounds.start + commentStart;
   let insertText = completedBreak + ' ';
-  let lineBreakText = newline + indent;
 
   return {
     handled: true,
     edits: [
       ...declarationEdits,
       { start: replaceStart, end: replaceEnd, text: insertText },
-      { start: lineBounds.end, end: lineBounds.end, text: lineBreakText },
+      { start: lineBounds.end, end: lineBounds.end, text: newLine + cells },
     ],
-    cursorOffset: lineBounds.end + insertText.length - (replaceEnd - replaceStart) + lineBreakText.length + declarationDelta,
+    cursorOffset: lineBounds.end + insertText.length - (replaceEnd - replaceStart) + newLine.length + declarationDelta,
   };
 }
 

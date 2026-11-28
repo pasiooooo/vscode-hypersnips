@@ -395,7 +395,7 @@ export function getAlignmentColumnCompletion(
   snapshot?: LatexDocumentSnapshot,
   structure?: AlignmentStructure,
   shrink = false
-): { missing: number; columnSpecEdit?: TextEdit } {
+): { missing: number; columnSpecEdit?: TextEdit; nextRowColumns?: number } {
   if (!Number.isInteger(offset) || offset < frame.beginEnd || offset > text.length || frame.beginEnd < 0) return { missing: 0 };
   structure ??= getAlignmentStructure(text, frame, snapshot);
   if (!structure) return { missing: 0 };
@@ -416,5 +416,24 @@ export function getAlignmentColumnCompletion(
   const occupied = rows.reduce((width, row) => row.valid ? Math.max(width, row.occupiedColumns) : width, 1);
   const expected = Math.max(current.columns, shrink ? occupied : peerColumns || (completed ? 0 : declared.columns || 0));
   const columnSpecEdit = columnSpecificationEdit(structure, expected, shrink);
-  return { missing: expected - current.columns, columnSpecEdit };
+  const nextRowColumns = !current.nonData && !rows.some(row => !row.valid) ? expected : undefined;
+  return { missing: expected - current.columns, columnSpecEdit, nextRowColumns };
+}
+
+/** Enter inserts the column markers first; the normal formatter places them once the caret is set. */
+export function getNewAlignmentRow(text: string, structure: AlignmentStructure, current: Row,
+  columns: number, indent: string, lineEnd: number) {
+  const { rows, base, source } = structure;
+  if (current.dataStart !== undefined && current.dataStart === current.separators[0]?.start) {
+    // Leading alignment padding on a row with an empty first cell is not indentation.
+    for (const peer of rows) {
+      if (!peer.valid || peer.nonData || peer.dataStart === undefined || peer.dataStart === peer.separators[0]?.start) continue;
+      const data = base + peer.dataStart;
+      const peerIndent = text.slice(text.lastIndexOf('\n', data - 1) + 1, data);
+      if (/^[ \t]*$/.test(peerIndent)) { indent = peerIndent; break; }
+    }
+  }
+  // A new row before data or a table rule needs its own terminator, unlike an unfinished final row.
+  const hasFollowingContent = /\S/.test(source.slice(lineEnd - base, rows[rows.length - 1].end));
+  return { indent, cells: ' &'.repeat(columns - 1) + (hasFollowingContent ? ' \\\\' : ' ') };
 }
