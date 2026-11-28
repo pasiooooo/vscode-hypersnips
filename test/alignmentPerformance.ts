@@ -196,7 +196,7 @@ async function testAffectedEnvironments() {
   });
   assert.strictEqual(measuredText, ' &' + bodies.join(''), 'only affected bodies and potentially inserted separators request glyphs');
   assert.strictEqual(editCalls, 1, 'multiple environments share one undo-preserving edit transaction');
-  assert.strictEqual(currentRequest!(), true);
+  assert.strictEqual(currentRequest!(), false, 'a completed request cannot run again');
 
   holdMeasurement = true;
   exported.schedule!(editor, event);

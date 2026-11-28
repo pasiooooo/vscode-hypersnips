@@ -38,7 +38,8 @@ async function check(initial, actions, enter = false) {
   vm.runInNewContext(fs.readFileSync(path.join(compiled, 'extension.js'), 'utf8') +
     '\nexports.checkRemoval = {scheduleAlignment, smartEnter, pendingCount: doc => pendingColumnRemovals.get(doc)?.tokens.size || 0};', {
     exports: exported, console,
-    setTimeout: callback => { timer = callback; return 1; }, clearTimeout: () => { timer = undefined; },
+    setTimeout: callback => { timer = async () => { timer = undefined; await callback(); }; return 1; },
+    clearTimeout: () => { timer = undefined; },
     require: name => {
       if (name === 'vscode') return vscode;
       if (name === './latexAlignment') return alignment;
@@ -62,6 +63,7 @@ async function check(initial, actions, enter = false) {
   }
   if (enter) await exported.checkRemoval.smartEnter(editor);
   await timer?.();
+  assert.strictEqual(timer, undefined, 'the formatter must not schedule another pass for its own writes');
   assert.strictEqual(exported.checkRemoval.pendingCount(document), 0, 'resolved deletion intent must be released');
   return text;
 }
@@ -89,6 +91,23 @@ void (async () => {
   const peer = '\\begin{tabular}{ll}\n  a & \\\\\n  b &\n\\end{tabular}';
   const shrunk = await check(peer, [text => [{ rangeOffset: text.lastIndexOf('&'), rangeLength: 1, text: '' }]]);
   assert.ok(shrunk.startsWith('\\begin{tabular}{l}'));
+  const twoRows = '\\begin{tabular}{ll}\n  a & \\\\\n  b & \\\\\n\\end{tabular}';
+  const changedRow = await check(twoRows, [remove, text => [{ rangeOffset: text.indexOf('b &'), rangeLength: 1, text: 'bb' }]]);
+  assert.ok(!changedRow.includes('&'), 'typing on a different row cannot reverse the pending column removal');
+  const matrix = label => `\\begin{matrix}\n  ${label}&b \\\\\n  longer&c \\\\\n\\end{matrix}`;
+  const untouched = matrix('untouched');
+  const burst = await check([matrix('p'), matrix('q'), untouched].join('\n'), [
+    text => [{ rangeOffset: text.indexOf('p&') + 1, rangeLength: 0, text: 'x' }],
+    text => [{ rangeOffset: text.indexOf('q&') + 1, rangeLength: 0, text: 'y' }],
+    () => [{ rangeOffset: 0, rangeLength: 0, text: '% moved both tables\n' }],
+  ]);
+  assert.ok(burst.includes('px     & b') && burst.includes('qy     & b'), 'both edited environments survive a later edit outside them');
+  assert.ok(burst.endsWith(untouched), 'unmodified environments keep their original spacing');
+  const uneven = '\\begin{tabular}{lcr}\n  a & b & \\\\\n  c & d \\\\\n\\end{tabular}';
+  const replaced = await check(uneven, [text => [{ rangeOffset: text.lastIndexOf('&'), rangeLength: 1, text: ' & ' }]]);
+  assert.ok(replaced.startsWith('\\begin{tabular}{lcr}'), 'replacing rather than deleting a separator cannot shrink peers');
+  const removedRow = await check(uneven, [text => [{ rangeOffset: text.indexOf('  a'), rangeLength: text.split('\n')[1].length + 1, text: '' }]]);
+  assert.ok(removedRow.startsWith('\\begin{tabular}{lcr}'), 'removing a whole row does not request a narrower declaration');
   for (const body of ['a \\&', 'a \\text{x&}', 'a % &']) {
     const preserved = await check('\\begin{tabular}{ll}\n  ' + body + '\n\\end{tabular}', [remove]);
     assert.ok(preserved.startsWith('\\begin{tabular}{ll}'), 'non-separator ampersands cannot authorize template shrinking');

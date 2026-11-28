@@ -12,7 +12,7 @@ async function main() {
   for (const dir of [path.join(userData, 'User'), snippets, workspace, temp]) mkdirSync(dir, { recursive: true });
   writeFileSync(path.join(userData, 'User', 'settings.json'), JSON.stringify({
     'hsnips.windows': snippets.replace(/\\/g, '/'), 'hsnips.linux': snippets, 'hsnips.mac': snippets,
-    'hsnips.autoAlign.enabled': false, 'editor.autoClosingBrackets': 'never',
+    'hsnips.autoAlign.enabled': false, 'hsnips.autoAlign.delayMs': 300, 'editor.autoClosingBrackets': 'never',
     'editor.autoClosingQuotes': 'never', 'editor.formatOnType': false,
     'editor.wordBasedSuggestions': 'off', 'files.autoSave': 'off',
     'workbench.startupEditor': 'none', 'chat.disableAIFeatures': true, 'security.workspace.trust.enabled': false,

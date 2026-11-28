@@ -294,14 +294,14 @@ export function getAutoAlignmentEdits(
   tabSize = 4,
   characterWidths: ReadonlyMap<string, number> = new Map(),
   snapshot?: LatexDocumentSnapshot,
-  shrinkIncomplete = false
+  removedSeparator = false
 ): TextEdit[] {
   const context = getLatexContext(text, offset, options, snapshot);
   if (context.inMarkdownCode || context.inVerbatimLikeEnvironment) return [];
   const pair = findLatexEnvironmentPairAt(text, offset, options, snapshot);
   if (!pair || !resolveLatexContextOptions(options).alignmentEnvironments.includes(pair.name)) return [];
   const structure = getAlignmentStructure(text, pair, snapshot);
-  const columns = structure ? getAlignmentColumnEdits(structure, offset, shrinkIncomplete) : [];
+  const columns = structure ? getAlignmentColumnEdits(structure, offset, removedSeparator) : [];
   if (!columns.length) return getAlignmentEdits(text, offset, options, tabSize, characterWidths, snapshot, structure);
 
   // Source anchors compose insertions, deletions and whitespace changes without overlapping edits.

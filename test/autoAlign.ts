@@ -8,6 +8,7 @@ export async function testAutoAlignSetting() {
   let edits = 0;
   let measurements = 0;
   let timer: (() => Promise<void>) | undefined;
+  let configuredDelay: number | undefined, scheduledDelay: number | undefined;
   let change: (event: any) => Promise<void>;
   let configure: (event: any) => void;
   let finishMeasurement: (() => void) | undefined;
@@ -39,7 +40,8 @@ export async function testAutoAlignSetting() {
       onDidChangeTextEditorSelection: disposable,
     },
     workspace: {
-      getConfiguration: () => ({ get: (key: string, fallback: unknown) => key == 'autoAlign.enabled' ? enabled : fallback }),
+      getConfiguration: () => ({ get: (key: string, fallback: unknown) => key === 'autoAlign.enabled' ? enabled :
+        key === 'autoAlign.delayMs' ? configuredDelay ?? fallback : fallback }),
       onDidSaveTextDocument: disposable,
       onDidCloseTextDocument: disposable,
       onDidChangeTextDocument: (handler: typeof change) => { change = handler; return disposable(); },
@@ -56,7 +58,7 @@ export async function testAutoAlignSetting() {
   let extensionPath = path.join(__dirname, '../src/extension.js');
   runInNewContext(readFileSync(extensionPath, 'utf8') + '\nexports.setSnippets = (snippets) => SNIPPETS_BY_LANGUAGE.set("latex", snippets);', {
     exports: exported, console,
-    setTimeout: (callback: typeof timer) => { timer = callback; return 1; },
+    setTimeout: (callback: typeof timer, ms: number) => { timer = callback; scheduledDelay = ms; return 1; },
     clearTimeout: () => { timer = undefined; },
     require: (name: string) => {
       if (name == 'vscode') return vscode;
@@ -91,6 +93,18 @@ export async function testAutoAlignSetting() {
   assert.strictEqual(measurements, 0);
   enabled = true;
   await change!(event);
+  assert.strictEqual(scheduledDelay, 1200, 'normal pauses between keystrokes must not format the table');
+  const obsolete = timer!;
+  configuredDelay = 2400;
+  text = text.slice(0, cursor) + 'ab' + text.slice(cursor);
+  document.version++;
+  await change!(event);
+  assert.strictEqual(scheduledDelay, configuredDelay, 'use the configured trailing idle interval');
+  await obsolete();
+  assert.strictEqual(measurements, 0, 'a superseded timer does not even start measuring');
+  const latest = timer;
+  await change!({ document, contentChanges: [] });
+  assert.strictEqual(timer, latest, 'metadata notifications do not discard or restart the pending work');
   await timer!();
   assert.strictEqual(edits, 1, 'enabled alignment applies edits');
   await change!(event);
@@ -102,9 +116,11 @@ export async function testAutoAlignSetting() {
   await change!(event);
   let running = timer!();
   enabled = false;
+  configure!({ affectsConfiguration: (key: string) => key === 'hsnips.autoAlign' });
+  enabled = true;
   finishMeasurement!();
   await running;
-  assert.strictEqual(edits, 1, 'turning alignment off during measurement prevents edits');
+  assert.strictEqual(edits, 1, 'disabling and re-enabling alignment cannot revive an obsolete measurement');
 
   let manualContextChecks = 0;
   exported.setSnippets!([
