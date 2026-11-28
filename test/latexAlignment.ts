@@ -1,5 +1,6 @@
 import * as assert from 'assert';
-import { getAlignmentEdits, mapAlignmentOffset } from '../src/latexAlignment';
+import { getAlignmentEdits, getAutoAlignmentEdits, mapAlignmentOffset } from '../src/latexAlignment';
+import { LatexDocumentState } from '../src/latexDocumentState';
 import { applyTextEditsToString } from '../src/latexEdit';
 import { ALIGNMENT_SEPARATOR_ENVIRONMENTS, LatexContextOptions } from '../src/latexContext';
 
@@ -11,7 +12,45 @@ function format(text: string, options: LatexContextOptions = {}, tabSize = 4) {
   return result;
 }
 
+function testMagnitudeTable() {
+  const source = String.raw`\begin{table}
+  \centering
+  \caption{震级标度}
+  \label{tab:seismic_magnitudes}
+  \begin{tabular}{ccc}
+    \toprule
+    震级标度 & 符号 & 公式 \\
+    \midrule
+    标量地震矩 & \(M_{\mathrm{0}}\) & \(M_{\mathrm{0}} = \mu A \bar{D}\) \\
+    矩震级 & \(M_{\mathrm{w}}\) & \(M_{\mathrm{w}} = \frac{2}{3} \log_{10} M_{\mathrm{0}} - 6.07\) \\
+    近震震级（里氏震级） & \(M_{\mathrm{L}}\) & \(M_{\mathrm{L}} = \log_{10} A - \log_{10} A_{\mathrm{0}}(\Delta)\) \\
+    面波震级（传统） & \(M_{\mathrm{s}}\) & \(M_{\mathrm{s}} = \log_{10}\left(\frac{A}{T}\right) + 1.66\log_{10}\Delta + 3.3\) \\
+    宽频带面波震级 & \(M_{\mathrm{S7}}\) & \(M_{\mathrm{S7}} = \log_{10}\left(\frac{V}{2\pi}\right)_{\max} + \sigma(\Delta)\) \\
+    短周期体波震级 & \(m_{\mathrm{b}}\) & \(m_{\mathrm{b}} = \log_{10}\left(\frac{A}{T}\right) + Q(\Delta, h)\) \\
+    长周期体波震级 & \(m_{\mathrm{B}}\) & \(m_{\mathrm{B}} = \log_{10}\left(\frac{V}{2\pi}\right)_{\max} + Q_{\mathrm{B}}(\Delta, h)\) \\
+    持续时间震级 & \(M_{\mathrm{D}}\) & \(M_{\mathrm{D}} = c_{\mathrm{0}} + c_{\mathrm{1}}\log_{10}\tau + c_{\mathrm{2}}\Delta\) \\
+    \bottomrule
+  \end{tabular}
+\end{table}`;
+  const cells = (line: string) => line.split('&').map(cell => cell.replace(/\\\\$/, '').trim());
+  const rows = (text: string) => text.split('\n').filter(line => line.includes('&'));
+  const original = rows(source).map(cells);
+  for (const snapshot of [undefined, new LatexDocumentState(source)]) {
+    const edits = getAutoAlignmentEdits(source, source.indexOf('6.07'), {}, 4, new Map(), snapshot);
+    const formatted = applyTextEditsToString(source, edits);
+    const data = rows(formatted);
+    assert.deepStrictEqual(data.map(cells), original, 'preserve every character inside the seismic formulas');
+    // All non-ASCII characters in this fixture are two-column CJK characters or full-width punctuation.
+    const stops = (line: string) => [...line.replace(/[^\x00-\x7f]/g, 'xx').matchAll(/&|\\\\/g)].map(match => match.index);
+    const header = stops(data[0]);
+    assert.equal(header.length, 3);
+    for (const row of data.slice(1)) assert.deepStrictEqual(stops(row), header, 'both separators and the row ending must align');
+    assert.deepStrictEqual(getAutoAlignmentEdits(formatted, formatted.indexOf('6.07')), [], 'a second pass is a no-op');
+  }
+}
+
 export function testLatexAlignment() {
+  testMagnitudeTable();
   const multiline = '\\begin{tabular}{@{}lll@{}}\n  A & B & C \\\\\n  \\[\n    \\frac{1}{2}\n  \\]\n  &\n  second\n  & third \\\\\n\\end{tabular}';
   assert.strictEqual(format(multiline), multiline, 'multiline cells keep their formula layout and do not widen the header');
   assert.ok(format('\\begin{tabular}{ll}\n  A & \\[x&y\\] \\\\\n  BBB & z \\\\\n\\end{tabular}').includes('\\[x&y\\]'), 'display-math separators are cell content');
@@ -35,8 +74,8 @@ export function testLatexAlignment() {
   a+b &= c-d \\ %first
   longer + beta &= gamma - delta \\[2pt]    % second & ignored + =
 \end{align}`), String.raw`\begin{align}
-  a      + b    & = c     - d     \\      %first
-  longer + beta & = gamma - delta \\[2pt] % second & ignored + =
+  a+b           & = c-d           \\ %first
+  longer + beta & = gamma - delta \\[2pt]    % second & ignored + =
 \end{align}`);
 
   let comments = String.raw`\begin{tabular}{ll}
@@ -45,8 +84,8 @@ export function testLatexAlignment() {
   % standalone comment stays put
 \end{tabular}`;
   let formattedComments = String.raw`\begin{tabular}{ll}
-  A-B    & 10\% \\ %no added space inside comment
-  Longer & 20\% \\ % second
+  A-B    & 10\% \\%no added space inside comment
+  Longer & 20\% \\     % second
   % standalone comment stays put
 \end{tabular}`;
   assert.strictEqual(format(comments), formattedComments);
@@ -58,9 +97,32 @@ export function testLatexAlignment() {
   Longer & $longer-c$ \\
 \end{tabular}`;
   assert.strictEqual(format(tableMath), String.raw`\begin{tabular}{ll}
-  A-B    & $a      + b$ \\
-  Longer & $longer - c$ \\
+  A-B    & $a+b$      \\
+  Longer & $longer-c$ \\
 \end{tabular}`);
+
+  for (const [name, args] of [['tabular', '{ll}'], ['tabular*', '{8cm}{ll}'], ['tabularx', '{8cm}{lX}'],
+    ['longtable', '{ll}'], ['array', '{ll}']]) {
+    const formula = name === 'array' ? 'x  =a+b-c' : String.raw`\(x  =a+b-c\)`;
+    const source = `\\begin{${name}}${args}\n  X&${formula} \\\\*[2pt]  % keep\n  longer&z \\\\%end\n\\end{${name}}`;
+    const formatted = format(source);
+    assert.ok(formatted.includes(formula), `${name}: keep intentional spacing as well as compact operators`);
+    assert.ok(formatted.includes('\\\\*[2pt]  % keep') && formatted.includes('\\\\%end'), `${name}: keep row suffixes`);
+  }
+
+  const interval = String.raw`\(x\in[0,1) + \text{A\&B}\)`;
+  const intervalTable = format(`\\begin{tabular}{ll}\n  X&${interval} \\\\\n  longer&y \\\\\n\\end{tabular}`);
+  assert.ok(intervalTable.includes('  X      & ' + interval), 'math brackets and literal ampersands cannot hide real column stops');
+
+  const innerAligned = String.raw`\begin{aligned}
+  p&q=r+s \\
+  longer&t   =u-v \\
+\end{aligned}`;
+  const nestedTable = `\\begin{tabular}{l}\n${innerAligned}\n\\end{tabular}`;
+  const innerOffset = nestedTable.indexOf('q=r');
+  const formattedInner = applyTextEditsToString(nestedTable, getAutoAlignmentEdits(nestedTable, innerOffset));
+  assert.ok(formattedInner.includes('  p      & q=r+s') && formattedInner.includes('  longer & t   =u-v'),
+    'an inner math environment in a table aligns its own separators but not its operators');
 
   let protectedContent = String.raw`\begin{align}
   \text{a+b & c = d} &= x^{-1} \\ % leave & + = alone
@@ -90,6 +152,27 @@ export function testLatexAlignment() {
   let wideSpace = '\\begin{matrix}\n  a\u3000&b \\\\\n  long&c \\\\\n\\end{matrix}';
   assert.ok(format(wideSpace).includes('a\u3000'));
 
+  const noStops = String.raw`\begin{align}
+  a+b=1    % no alignment points
+\end{align}`;
+  assert.strictEqual(format(noStops), noStops);
+  const unfinished = String.raw`\begin{align}
+  longer&y-z \\  % leave & = and - alone
+  x&    % unfinished cell
+\end{align}`;
+  assert.strictEqual(format(unfinished), unfinished.replace('x&', 'x      &').replace('longer&', 'longer & '));
+
+  const uneven = String.raw`\begin{align}
+  a-b&x+y=3&z \\%one
+  long  + 1&long-name=id \\*[2pt]    %two
+\end{align}`;
+  const expanded = applyTextEditsToString(uneven, getAutoAlignmentEdits(uneven, uneven.indexOf('long-name')));
+  const fields = expanded.split('\n').slice(1, -1).map(line =>
+    line.slice(0, line.indexOf('\\\\')).split('&').map(value => value.trim()));
+  assert.deepStrictEqual(fields, [['a-b', 'x+y=3', 'z'], ['long  + 1', 'long-name=id', '']]);
+  assert.ok(expanded.includes('\\\\%one') && expanded.includes('\\\\*[2pt]    %two'));
+  assert.deepStrictEqual(getAutoAlignmentEdits(expanded, expanded.indexOf('long-name')), []);
+
   for (let environment of [...ALIGNMENT_SEPARATOR_ENVIRONMENTS, 'custom']) {
     let source = `\\begin{${environment}}\n  a&b \\\\\n  longer&c \\\\\n\\end{${environment}}`;
     let expected = `\\begin{${environment}}\n  a      & b \\\\\n  longer & c \\\\\n\\end{${environment}}`;
@@ -106,7 +189,7 @@ export function testLatexAlignment() {
 \end{align}`;
   let nestedResult = format(nested);
   assert.ok(nestedResult.includes('    a&b'));
-  assert.ok(nestedResult.includes('  a    & = 1'));
+  assert.ok(nestedResult.includes('  a    & =1'));
   let inner = applyTextEditsToString(nested, getAlignmentEdits(nested, nested.indexOf('a&b')));
   assert.ok(inner.includes('    a      & b'));
   assert.ok(inner.includes('  a&=1'));

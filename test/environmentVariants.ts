@@ -93,6 +93,20 @@ for (const name of [...alignment, ...rowOnly]) {
   }
 }
 
+// All registered environments, including user additions, use the same two structural stops.
+for (const name of [...alignment, 'customColumns']) {
+  const options = name === 'customColumns' ? { extraAlignmentEnvironments: [name] } : {};
+  const cells = [['a=b-c', 'pre-test id=42', '\\\\% one'], ['longer  + x=2', 'long-prefix id=11', '\\\\*[2pt]    % two & =']];
+  const source = fixture(name, cells.map(([a, b, tail]) => a + '&' + b + tail).join('\n'));
+  const expected = fixture(name, cells.map(([a, b, tail]) =>
+    a.padEnd(cells[1][0].length) + ' & ' + b.padEnd(cells[1][1].length) + ' ' + tail).join('\n'));
+  for (const snapshot of snapshots(source, options)) {
+    const edits = getAutoAlignmentEdits(source, source.indexOf('pre-test'), options, 4, new Map(), snapshot);
+    assert.strictEqual(applyTextEditsToString(source, edits), expected, `${name}: only separators and row endings align`);
+  }
+  assert.deepStrictEqual(getAutoAlignmentEdits(expected, expected.indexOf('pre-test'), options), [], `${name}: stable second pass`);
+}
+
 // Declarations set initial completion counts and never become first-row content.
 for (const name of alignment) {
   const { text, offset } = marked(fixture(name, 'a<cursor>'));
