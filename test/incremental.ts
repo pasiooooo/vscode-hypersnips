@@ -14,6 +14,9 @@ function check(state: LatexDocumentState, offsets?: number[]) {
   for (const offset of offsets || Array.from({ length: state.text.length + 1 }, (_, i) => i)) {
     const context = edit.getLatexContext(state.text, offset, state.options);
     const legacyContext = getLatexContext(state.text, offset, state.options);
+    const protection = state.alignmentContextAt(offset);
+    assert.strictEqual(protection.inMarkdownCode, context.inMarkdownCode);
+    assert.strictEqual(protection.inVerbatimLikeEnvironment, context.inVerbatimLikeEnvironment);
     assert.deepStrictEqual(state.contextAt(offset), context,
       `context offset=${offset} text=${JSON.stringify(state.text)}`);
     // Only smart-key scope changed; all other context fields retain the frozen contract.

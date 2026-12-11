@@ -34,6 +34,7 @@ import {
 } from '../src/snippetProfiles';
 import { parse } from '../src/parser';
 import { testLatexAlignment } from './latexAlignment';
+import { testAlignmentProperties } from './alignmentProperties';
 import { testFontMetrics } from './fontMetrics';
 import { testAutoAlignSetting } from './autoAlign';
 
@@ -650,6 +651,7 @@ testSmartEnter();
 testSmartEnterRecovery();
 testAlignmentTab();
 testLatexAlignment();
+testAlignmentProperties();
 testEnvironmentConversion();
 testEnvironmentNameSync();
 testWrapUnwrapMathStructure();

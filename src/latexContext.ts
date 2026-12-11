@@ -62,60 +62,8 @@ export const ROW_BREAK_ENVIRONMENTS = [
   'longtable',
 ];
 
-export const ALIGNMENT_SEPARATOR_ENVIRONMENTS = [
-  'align',
-  'align*',
-  'aligned',
-  'alignedat',
-  'alignedat*',
-  'alignat',
-  'alignat*',
-  'xalignat',
-  'xalignat*',
-  'xxalignat',
-  'flalign',
-  'flalign*',
-  'eqnarray',
-  'eqnarray*',
-  'split',
-  'matrix',
-  'matrix*',
-  'pmatrix',
-  'pmatrix*',
-  'bmatrix',
-  'bmatrix*',
-  'Bmatrix',
-  'Bmatrix*',
-  'vmatrix',
-  'vmatrix*',
-  'Vmatrix',
-  'Vmatrix*',
-  'smallmatrix',
-  'smallmatrix*',
-  'psmallmatrix',
-  'psmallmatrix*',
-  'bsmallmatrix',
-  'bsmallmatrix*',
-  'Bsmallmatrix',
-  'Bsmallmatrix*',
-  'vsmallmatrix',
-  'vsmallmatrix*',
-  'Vsmallmatrix',
-  'Vsmallmatrix*',
-  'cases',
-  'cases*',
-  'dcases',
-  'dcases*',
-  'rcases',
-  'rcases*',
-  'drcases',
-  'drcases*',
-  'array',
-  'tabular',
-  'tabular*',
-  'tabularx',
-  'longtable',
-];
+const ROW_BREAK_ONLY = new Set(['gather', 'gather*', 'gathered', 'lgathered', 'rgathered', 'multline', 'multline*', 'multlined']);
+export const ALIGNMENT_SEPARATOR_ENVIRONMENTS = ROW_BREAK_ENVIRONMENTS.filter(name => !ROW_BREAK_ONLY.has(name));
 
 export const MATH_ENVIRONMENTS = [
   'math',
@@ -255,13 +203,40 @@ export function isEscaped(text: string, index: number) {
   return slashCount % 2 == 1;
 }
 
-export function findLatexCommentStart(line: string) {
-  for (let index = 0; index < line.length; index++) {
-    if (line[index] == '%' && !isEscaped(line, index)) {
-      return index;
-    }
+/** A bare math bracket is data; only a command, its argument or a row ending can take an option. */
+export function startsLatexOption(text: string, bracket: number) {
+  let i = bracket;
+  const skipGap = () => { while (i > 0 && /\s/.test(text[i - 1])) i--; };
+  skipGap();
+  const sameLine = !text.slice(i, bracket).includes('\n');
+  while (text[i - 1] === '}' || text[i - 1] === ']') {
+    if (sameLine) return true;
+    // A later line may continue a command's arguments, or start the first data row after a preamble.
+    const opens: string[] = [];
+    do {
+      const ch = text[--i];
+      if (!'{}[]'.includes(ch) || isEscaped(text, i)) continue;
+      const top = opens[opens.length - 1];
+      if (ch === '}') opens.push('{');
+      else if (ch === ']' && top !== '{') opens.push('[');
+      else if (ch === top) opens.pop();
+    } while (i > 0 && opens.length);
+    if (opens.length) return false;
+    skipGap();
   }
+  if (text[i - 1] === '*') i--;
+  const end = i;
+  while (i > 0 && /[A-Za-z]/.test(text[i - 1])) i--;
+  if (text[i - 1] !== '\\') return false;
+  if (i === end) return sameLine && isEscaped(text, i - 1);
+  const command = text.slice(i, end);
+  return !isEscaped(text, i - 1) && (sameLine || (command !== 'begin' && command !== 'end'));
+}
 
+export function findLatexCommentStart(line: string) {
+  for (let at = line.indexOf('%'); at !== -1; at = line.indexOf('%', at + 1)) {
+    if (!isEscaped(line, at)) return at;
+  }
   return -1;
 }
 
@@ -314,18 +289,9 @@ function maskRegexRanges(chars: string[], text: string, regexp: RegExp) {
   }
 }
 
-export function sanitizeLatexForParsing(
-  text: string,
-  markdownFenceRanges = getMarkdownFenceRanges(text)
-) {
-  if (!markdownFenceRanges.length && !text.includes('`') && !text.includes('<!--')) {
-    if (!text.includes('%')) return text;
-    return text.replace(/[^\n]+/g, (line) => {
-      const comment = findLatexCommentStart(line);
-      return comment == -1 ? line : line.slice(0, comment) +
-        line.slice(comment).replace(/[^\r]/g, ' ');
-    });
-  }
+/** Hide Markdown regions without hiding LaTeX comment markers; all source offsets stay valid. */
+export function maskMarkdownForParsing(text: string, markdownFenceRanges = getMarkdownFenceRanges(text)) {
+  if (!markdownFenceRanges.length && !text.includes('`') && !text.includes('<!--')) return text;
   let chars = text.split('');
 
   for (let range of markdownFenceRanges) {
@@ -335,21 +301,16 @@ export function sanitizeLatexForParsing(
   maskRegexRanges(chars, text, /<!--[\s\S]*?-->/g);
   maskRegexRanges(chars, text, /`[^`\n]*`/g);
 
-  let lineStart = 0;
-  while (lineStart <= chars.length) {
-    let newline = chars.indexOf('\n', lineStart);
-    let lineEnd = newline == -1 ? chars.length : newline;
-    let line = chars.slice(lineStart, lineEnd).join('');
-    let commentStart = findLatexCommentStart(line);
-    if (commentStart != -1) {
-      maskRange(chars, lineStart + commentStart, lineEnd);
-    }
-
-    if (newline == -1) break;
-    lineStart = newline + 1;
-  }
-
   return chars.join('');
+}
+
+export function sanitizeLatexForParsing(text: string, markdownFenceRanges = getMarkdownFenceRanges(text)) {
+  const latex = maskMarkdownForParsing(text, markdownFenceRanges);
+  if (!latex.includes('%')) return latex;
+  return latex.replace(/[^\n]+/g, line => {
+    const comment = findLatexCommentStart(line);
+    return comment === -1 ? line : line.slice(0, comment) + line.slice(comment).replace(/[^\r]/g, ' ');
+  });
 }
 
 export function stripLatexComments(text: string) {
@@ -528,9 +489,7 @@ function isInsideTextLikeCommandInSanitized(
     '\\\\(' + resolved.textLikeCommands.map(escapeRegExp).join('|') + ')\\s*\\{',
     'g'
   );
-  let match: RegExpExecArray | null;
-
-  while ((match = commandReg.exec(sanitized)) !== null) {
+  while (commandReg.exec(sanitized)) {
     let openBrace = commandReg.lastIndex - 1;
     let closeBrace = findMatchingBrace(sanitized, openBrace, sanitized.length);
     if (closeBrace == -1 || closeBrace >= sanitized.length) {
@@ -539,10 +498,6 @@ function isInsideTextLikeCommandInSanitized(
   }
 
   return false;
-}
-
-function getMathDelimiterStack(text: string, offset: number) {
-  return getMathDelimiterStackFromSanitized(sanitizeLatexForParsing(text.substring(0, offset)));
 }
 
 function getMathDelimiterStackFromSanitized(beforeCursor: string) {

@@ -51,45 +51,22 @@ interface CompletionMatchContext {
   longContext?: string;
 }
 
-interface SnippetMatch {
-  snippetMatches: boolean;
-  prefixMatches: boolean;
-  range: vscode.Range;
-  label: string;
-  groups: string[];
-}
-
 function createCompletionMatchContext(
   document: vscode.TextDocument,
   position: vscode.Position
 ): CompletionMatchContext {
-  let line = document.getText(lineRange(0, position));
-
   // Grab everything until previous whitespace as our matching context.
-  let match = line.match(/\S*$/);
-  let contextRange = lineRange((match as RegExpMatchArray).index || 0, position);
-  let context = document.getText(contextRange);
-  let precedingContextRange = new vscode.Range(
-    position.line,
-    0,
-    position.line,
-    (match as RegExpMatchArray).index || 0
-  );
-  let precedingContext = document.getText(precedingContextRange);
-  let isPrecedingContextWhitespace = precedingContext.match(/^\s*$/) != null;
-
-  let wordRange = document.getWordRangeAtPosition(position) || contextRange;
-  if (wordRange.end != position) {
-    wordRange = new vscode.Range(wordRange.start, position);
-  }
-  let wordContext = document.getText(wordRange);
-
+  const line = document.getText(lineRange(0, position));
+  const contextStart = /\S*$/.exec(line)!.index;
+  const contextRange = lineRange(contextStart, position);
+  const context = line.slice(contextStart);
+  const word = document.getWordRangeAtPosition(position);
   return {
     line,
     contextRange,
     context,
-    isPrecedingContextWhitespace,
-    wordContext,
+    wordContext: word ? document.getText(new vscode.Range(word.start, position)) : context,
+    isPrecedingContextWhitespace: /^\s*$/.test(line.slice(0, contextStart)),
   };
 }
 
@@ -121,69 +98,68 @@ function matchSnippet(
   position: vscode.Position,
   snippet: HSnippet,
   context: CompletionMatchContext,
-  includePrefixes = true
-): SnippetMatch {
+  prefixes?: CompletionInfo[]
+): CompletionInfo | undefined {
   let snippetMatches = false;
-  let snippetRange = context.contextRange;
-  let prefixMatches = false;
-  let matchGroups: string[] = [];
+  let range = context.contextRange;
   let label = snippet.trigger;
+  let groups: string[] = [];
+  let matchingPrefix: string | null = null;
 
   if (snippet.trigger) {
-    let matchingPrefix = null;
-
     if (snippet.inword) {
       snippetMatches = context.context.endsWith(snippet.trigger);
-      matchingPrefix = snippetMatches
-        ? snippet.trigger
-        : includePrefixes ? matchSuffixPrefix(context.context, snippet.trigger) : null;
-    } else if (snippet.wordboundary) {
-      snippetMatches = context.wordContext == snippet.trigger;
-      matchingPrefix = (includePrefixes || snippetMatches) && snippet.trigger.startsWith(context.wordContext) ? context.wordContext : null;
-    } else if (snippet.beginningofline) {
-      snippetMatches = context.context.endsWith(snippet.trigger) && context.isPrecedingContextWhitespace;
-      matchingPrefix =
-        (includePrefixes || snippetMatches) && snippet.trigger.startsWith(context.context) && context.isPrecedingContextWhitespace
-          ? context.context
-          : null;
+      if (snippetMatches) matchingPrefix = snippet.trigger;
+      else if (prefixes) matchingPrefix = matchSuffixPrefix(context.context, snippet.trigger);
     } else {
-      snippetMatches = context.context == snippet.trigger;
-      matchingPrefix = (includePrefixes || snippetMatches) && snippet.trigger.startsWith(context.context) ? context.context : null;
-    }
-
-    if (matchingPrefix) {
-      snippetRange = new vscode.Range(position.translate(0, -matchingPrefix.length), position);
-      prefixMatches = true;
+      const token = snippet.wordboundary ? context.wordContext : context.context;
+      const lineOnly = !snippet.wordboundary && snippet.beginningofline;
+      if (!lineOnly || context.isPrecedingContextWhitespace) {
+        snippetMatches = lineOnly ? token.endsWith(snippet.trigger) : token === snippet.trigger;
+        if ((prefixes || snippetMatches) && snippet.trigger.startsWith(token)) {
+          matchingPrefix = token;
+        }
+      }
     }
   } else if (snippet.regexp) {
-    let regexContext = context.line;
-
-    if (snippet.multiline) {
-      regexContext = getLongContext(document, position, context);
-    }
-
-    let match = snippet.regexp.exec(regexContext);
+    const regexContext = snippet.multiline ? getLongContext(document, position, context) : context.line;
+    const match = snippet.regexp.exec(regexContext);
     if (match) {
-      let charOffset = match.index - regexContext.lastIndexOf('\n', match.index) - 1;
-      let lineOffset = match[0].split('\n').length - 1;
-
-      snippetRange = new vscode.Range(
+      const charOffset = match.index - regexContext.lastIndexOf('\n', match.index) - 1;
+      const lineOffset = match[0].split('\n').length - 1;
+      range = new vscode.Range(
         new vscode.Position(position.line - lineOffset, charOffset),
         position
       );
       snippetMatches = true;
-      matchGroups = match;
+      groups = match;
       label = match[0];
     }
   }
 
-  return {
-    snippetMatches,
-    prefixMatches,
-    range: snippetRange,
-    label,
-    groups: matchGroups,
-  };
+  const expand = snippet.automatic && snippetMatches;
+  if (!expand && !matchingPrefix) return;
+  if (matchingPrefix) {
+    range = new vscode.Range(position.translate(0, -matchingPrefix.length), position);
+  }
+  const info = new CompletionInfo(snippet, label, range, groups);
+  if (expand) return info;
+  prefixes?.push(info);
+}
+
+// Either path stops on the first automatic match. Only the suggestion provider collects prefixes.
+function completeSnippets(
+  document: vscode.TextDocument,
+  position: vscode.Position,
+  snippets: HSnippet[],
+  prefixes?: CompletionInfo[]
+): CompletionInfo | undefined {
+  const context = createCompletionMatchContext(document, position);
+  for (const snippet of snippets) {
+    if (!prefixes && !snippet.automatic) continue;
+    const expansion = matchSnippet(document, position, snippet, context, prefixes);
+    if (expansion) return expansion;
+  }
 }
 
 export function getAutomaticCompletion(
@@ -191,16 +167,7 @@ export function getAutomaticCompletion(
   position: vscode.Position,
   snippets: HSnippet[]
 ): CompletionInfo | undefined {
-  let context = createCompletionMatchContext(document, position);
-
-  for (let snippet of snippets) {
-    if (!snippet.automatic) continue;
-
-    let match = matchSnippet(document, position, snippet, context, false);
-    if (match.snippetMatches) {
-      return new CompletionInfo(snippet, match.label, match.range, match.groups);
-    }
-  }
+  return completeSnippets(document, position, snippets);
 }
 
 export function getCompletions(
@@ -208,20 +175,6 @@ export function getCompletions(
   position: vscode.Position,
   snippets: HSnippet[]
 ): CompletionInfo[] | CompletionInfo | undefined {
-  let context = createCompletionMatchContext(document, position);
-  let completions = [];
-
-  for (let snippet of snippets) {
-    let match = matchSnippet(document, position, snippet, context);
-
-    if (snippet.automatic && match.snippetMatches) {
-      return new CompletionInfo(snippet, match.label, match.range, match.groups);
-    }
-
-    if (match.prefixMatches) {
-      completions.push(new CompletionInfo(snippet, match.label, match.range, match.groups));
-    }
-  }
-
-  return completions;
+  const prefixes: CompletionInfo[] = [];
+  return completeSnippets(document, position, snippets, prefixes) ?? prefixes;
 }

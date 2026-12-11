@@ -145,3 +145,24 @@ for (let attempt = 0; attempt < 120; attempt++) {
   }
 }
 console.log('Live columns: declarations, multiline cells, math scope, edit composition and caret preservation passed');
+
+// Translation by a prefix preserves every edit (including edit boundaries, not just the result).
+const contextModule = require('../src/latexContext') as typeof import('../src/latexContext');
+const localTable = '\\begin{tabular}{ll}\na & b \\\\*[2pt] % note\nx \\\\ % note\n\\end{tabular}';
+const localAt = localTable.indexOf('a &');
+const localPlan = getAutoAlignmentEdits(localTable, localAt);
+assert.ok(localPlan.some(e => e.text.includes('&')));
+for (const prefix of ['prefix 😀\r\n', '$x$\n'.repeat(16384), '\\begin{outer}\n']) {
+  const text = prefix + localTable + '\n' + localTable + (prefix.includes('outer') ? '\n\\end{outer}' : '');
+  const state = new LatexDocumentState(text), sanitize = contextModule.sanitizeLatexForParsing;
+  let longest = 0;
+  contextModule.sanitizeLatexForParsing = (input, ranges) => {
+    longest = Math.max(longest, input.length);
+    return sanitize(input, ranges);
+  };
+  try {
+    const edits = getAutoAlignmentEdits(text, prefix.length + localAt, {}, 4, new Map(), state);
+    assert.deepStrictEqual(edits, localPlan.map(e => ({ ...e, start: e.start + prefix.length, end: e.end + prefix.length })));
+    assert.ok(longest <= localTable.length + 4, `reparsed ${longest} code units outside a ${localTable.length}-unit table`);
+  } finally { contextModule.sanitizeLatexForParsing = sanitize; }
+}

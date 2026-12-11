@@ -1,71 +1,67 @@
 const assert = require('assert');
-const fs = require('fs');
-const path = require('path');
-const vm = require('vm');
-const compiled = path.resolve(__dirname, '../tmp/test-out/src');
-const alignment = require(path.join(compiled, 'latexAlignment'));
-const edit = require(path.join(compiled, 'latexEdit'));
-const columns = require(path.join(compiled, 'latexColumns'));
-const { LatexDocumentState } = require(path.join(compiled, 'latexDocumentState'));
+const { createSession, Selection, settle } = require('../tmp/test-out/test/alignmentSelection');
+
+async function flush(s) {
+  for (const timer of s.timers.filter(t => t.live)) await timer.fire();
+  assert.ok(!s.timers.some(t => t.live), 'the formatter must not schedule another pass for its own writes');
+}
 
 async function check(initial, actions, enter = false) {
-  let text = initial, timer;
-  class Range { constructor(start, end) { this.start = start; this.end = end; } }
-  class Selection {
-    constructor(anchor, active) { this.anchor = anchor; this.active = active; this.isEmpty = anchor === active; }
-    get start() { return this.active; }
-  }
-  const document = { version: 1, eol: 1, uri: {}, languageId: 'latex', getText: () => text,
-    offsetAt: value => value, positionAt: value => value };
-  const editor = { document, options: { tabSize: 4 }, selections: [new Selection(0, 0)],
-    get selection() { return this.selections[0]; }, set selection(value) { this.selections = [value]; }, revealRange() {},
-    async edit(callback) {
-      const previous = new LatexDocumentState(text, document.version);
-      const edits = [];
-      callback({ replace(range, value) { edits.push({ start: range.start, end: range.end, text: value }); } });
-      const ordered = [...edits].sort((a, b) => a.start - b.start);
-      for (let i = 1; i < ordered.length; i++) assert.ok(ordered[i - 1].end <= ordered[i].start);
-      text = edit.applyTextEditsToString(text, edits);
-      document.version++;
-      exported.checkRemoval.scheduleAlignment(editor, { document, contentChanges: edits.map(value => ({
-        rangeOffset: value.start, rangeLength: value.end - value.start, text: value.text,
-      })) }, previous);
-      return true;
-    } };
-  const vscode = { Range, Selection, EndOfLine: { CRLF: 2 }, env: {}, window: { activeTextEditor: editor },
-    workspace: { getConfiguration: () => ({ get: (_key, fallback) => fallback }) } };
-  const exported = {};
-  vm.runInNewContext(fs.readFileSync(path.join(compiled, 'extension.js'), 'utf8') +
-    '\nexports.checkRemoval = {scheduleAlignment, smartEnter, pendingCount: doc => pendingColumnRemovals.get(doc)?.tokens.size || 0};', {
-    exports: exported, console,
-    setTimeout: callback => { timer = async () => { timer = undefined; await callback(); }; return 1; },
-    clearTimeout: () => { timer = undefined; },
-    require: name => {
-      if (name === 'vscode') return vscode;
-      if (name === './latexAlignment') return alignment;
-      if (name === './latexColumns') return columns;
-      if (name === './latexEdit') return edit;
-      if (name === './latexDocumentState') return { LatexDocumentState };
-      if (name === './fontMetrics') return { getFontCharacterWidths: async () => new Map() };
-      return {};
-    },
-  });
+  const s = createSession(initial, [new Selection(0)]);
   for (const action of actions) {
-    if (action === 'flush') { await timer?.(); continue; }
-    const previous = new LatexDocumentState(text, document.version);
-    const changes = action(text);
-    text = edit.applyTextEditsToString(text, changes.map(change => ({
-      start: change.rangeOffset, end: change.rangeOffset + change.rangeLength, text: change.text,
+    if (action === 'flush') { await flush(s); continue; }
+    await s.userChanges(action(s.document.getText()).map(c => ({
+      start: c.rangeOffset, end: c.rangeOffset + c.rangeLength, text: c.text,
     })));
-    document.version++;
-    editor.selection = new Selection(changes[0].rangeOffset + changes[0].text.length, changes[0].rangeOffset + changes[0].text.length);
-    exported.checkRemoval.scheduleAlignment(editor, { document, contentChanges: changes }, previous);
   }
-  if (enter) await exported.checkRemoval.smartEnter(editor);
-  await timer?.();
-  assert.strictEqual(timer, undefined, 'the formatter must not schedule another pass for its own writes');
-  assert.strictEqual(exported.checkRemoval.pendingCount(document), 0, 'resolved deletion intent must be released');
-  return text;
+  if (enter) await s.command('hsnips.smartEnter');
+  await settle();
+  await flush(s);
+  assert.strictEqual(s.removalCount, 0, 'resolved deletion intent must be released');
+  return s.document.getText();
+}
+
+async function columnIntentTraces() {
+  const kinds = ['remove', 'occupied', 'retype', 'literal'];
+  for (const a of kinds) for (const b of kinds) for (const order of ['AB', 'BA']) for (const split of [false, true]) {
+    const kindsById = { A: a, B: b };
+    const table = id => ['\\begin{tabular}{@{}lc@{}}', `  ${id} \\text{x&y} & \\\\`,
+      `  ${id}peer & ${kindsById[id] === 'occupied' ? 'keep ' : ''}\\\\`, '\\end{tabular}'].join('\n');
+    const s = createSession(table('A') + '\n' + table('B'), [new Selection(0)]);
+    const pending = new Set(), narrow = new Set();
+    const replay = `${order}, A=${a}, B=${b}, flushBetween=${split}`;
+    async function checkpoint() {
+      await flush(s);
+      for (const id of pending) if (kindsById[id] === 'remove') narrow.add(id);
+      pending.clear();
+      const headers = s.document.getText().split('\n').filter(line => line.startsWith('\\begin'));
+      assert.deepStrictEqual(headers, ['A', 'B'].map(id => `\\begin{tabular}{@{}${narrow.has(id) ? 'l' : 'lc'}@{}}`), replay);
+      assert.strictEqual(s.removalCount, 0, replay + ': consumed');
+    }
+    for (const id of order) {
+      const kind = kindsById[id], text = s.document.getText(), row = text.indexOf(id + ' \\text');
+      assert.ok(row >= 0, replay);
+      const literal = text.indexOf('{x&y}', row) + 2;
+      const separator = text.lastIndexOf('&', text.indexOf('\n', row));
+      assert.ok(literal > row && separator > literal, replay);
+      const at = kind === 'literal' ? literal : separator;
+      await s.user(at, at + 1, kind === 'retype' ? ' & ' : '');
+      if (kind === 'remove' || kind === 'occupied') pending.add(id);
+      assert.strictEqual(s.removalCount, pending.size, replay + ': only structural deletions grant intent');
+      if (id === order[0]) {
+        await s.user(0, 0, '% relocated\n');
+        if (split) await checkpoint();
+      }
+    }
+    await checkpoint();
+    for (const id of order) {
+      const kind = kindsById[id], lines = s.document.getText().split('\n');
+      const peer = lines.find(line => line.includes(id + 'peer'));
+      assert.ok(peer.includes('&') === !narrow.has(id), replay + ': peer width');
+      assert.ok(peer.includes('keep') === (kind === 'occupied'), replay + ': peer content');
+      assert.ok(lines.some(line => line.includes(`${id} \\text{${kind === 'literal' ? 'xy' : 'x&y'}}`)), replay);
+    }
+  }
 }
 void (async () => {
   const initial = '\\begin{tabular}{ll}\n  a &\n\\end{tabular}';
@@ -112,5 +108,6 @@ void (async () => {
     const preserved = await check('\\begin{tabular}{ll}\n  ' + body + '\n\\end{tabular}', [remove]);
     assert.ok(preserved.startsWith('\\begin{tabular}{ll}'), 'non-separator ampersands cannot authorize template shrinking');
   }
+  await columnIntentTraces();
   console.log('Column deletion scheduling: debounce, immediate Enter, scope, anchors and false triggers passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -1,10 +1,11 @@
-import { getLatexContext, isEscaped, LATEX_ENVIRONMENT_TOKEN, LatexContextOptions, LatexEditorContext, LatexEnvironmentFrame,
+import { isInsideLatexLineComment, isInsideMarkdownCode, isEscaped, LATEX_ENVIRONMENT_TOKEN, LatexContextOptions, LatexEditorContext, LatexEnvironmentFrame,
   LatexMathKind, resolveLatexContextOptions, sanitizeLatexForParsing } from './latexContext';
 import { LatexEnvironmentPair, MathDelimiterPair, SingleTextChange, parseBracedArguments } from './environmentConvert';
 
 export interface LatexDocumentSnapshot {
   readonly text: string;
   contextAt(offset: number): LatexEditorContext;
+  alignmentContextAt?(offset: number): Pick<LatexEditorContext, 'inMarkdownCode' | 'inVerbatimLikeEnvironment'>;
   environmentPairAt(offset: number): LatexEnvironmentPair | undefined;
   displayDelimiterAt(offset: number): MathDelimiterPair | undefined;
   readonly sanitizedText: string;
@@ -71,32 +72,35 @@ function parseBlock(raw: string, command: RegExp, sanitized = sanitizeLatexForPa
   return block;
 }
 
+function matchEnvironment(stack: TokenRef<EnvironmentToken>[], block: Block, token: EnvironmentToken, verbatim: string[]) {
+  // No opener is pushed inside a verbatim environment, so it can only be at the top.
+  const top = stack[stack.length - 1];
+  if (top && verbatim.includes(top.token.name)) {
+    if (token.kind === 'end' && token.name === top.token.name) stack.pop();
+  } else if (token.kind === 'begin') stack.push({ block, token });
+  else {
+    for (let i = stack.length - 1; i >= 0; i--) {
+      if (stack[i].token.name === token.name) return stack.splice(i, 1)[0];
+    }
+  }
+}
+
+function matchDelimiter(stack: TokenRef<DelimiterToken>[], block: Block, token: DelimiterToken) {
+  if (stack[stack.length - 1]?.token.kind === token.kind &&
+    (token.close || token.kind === 'inlineDollar' || token.kind === 'displayDollar')) return stack.pop();
+  if (!token.close) stack.push({ block, token });
+}
+
 function advance(before: ParseState, block: Block, verbatim: string[]): ParseState {
   let environments = before.environments;
   if (block.environments.length) {
     environments = environments.slice();
-    for (const token of block.environments) {
-      let verbatimIndex = -1;
-      for (let i = environments.length - 1; i >= 0; i--) {
-        if (verbatim.includes(environments[i].token.name)) { verbatimIndex = i; break; }
-      }
-      if (verbatimIndex >= 0) {
-        if (token.kind == 'end' && token.name == environments[verbatimIndex].token.name) environments.splice(verbatimIndex, 1);
-      } else if (token.kind == 'begin') environments.push({ block, token });
-      else {
-        const index = environments.map((ref) => ref.token.name).lastIndexOf(token.name);
-        if (index >= 0) environments.splice(index, 1);
-      }
-    }
+    for (const token of block.environments) matchEnvironment(environments, block, token, verbatim);
   }
   let delimiters = before.delimiters;
   if (block.delimiters.length) {
     delimiters = delimiters.slice();
-    for (const token of block.delimiters) {
-      if (delimiters[delimiters.length - 1]?.token.kind == token.kind &&
-        (token.close || token.kind == 'inlineDollar' || token.kind == 'displayDollar')) delimiters.pop();
-      else if (!token.close) delimiters.push({ block, token });
-    }
+    for (const token of block.delimiters) matchDelimiter(delimiters, block, token);
   }
   let depth = before.depth;
   let textDepths = before.textDepths;
@@ -187,7 +191,7 @@ export class LatexDocumentState implements LatexDocumentSnapshot {
   private readonly command: RegExp;
   private readonly pending: RegExp;
   private sanitizedCache?: string;
-  private pairsCache?: LatexEnvironmentPair[];
+  private readonly environmentPairs = new Map<number, LatexEnvironmentPair>();
   private delimitersCache?: MathDelimiterPair[];
   private readonly pairQueries = new Map<number, LatexEnvironmentPair | undefined>();
   private readonly delimiterQueries = new Map<number, MathDelimiterPair | undefined>();
@@ -312,6 +316,19 @@ export class LatexDocumentState implements LatexDocumentSnapshot {
     return low;
   }
 
+  alignmentContextAt(offset: number) {
+    offset = Math.max(0, Math.min(this.text.length, offset));
+    const cached = this.contexts.get(offset);
+    if (cached) return cached;
+    const index = this.indexAt(offset), { block, before } = this.checkpoints[index];
+    const raw = block.raw.slice(0, offset - this.starts[index]);
+    if (raw.includes('\\')) return this.contextAt(offset);
+    // No environment token can occur without a backslash. A verbatim opener, if any, is still on top.
+    const top = before.environments[before.environments.length - 1];
+    return { inMarkdownCode: isInsideMarkdownCode(raw, raw.length),
+      inVerbatimLikeEnvironment: !!top && this.resolved.verbatimLikeEnvironments.includes(top.token.name) };
+  }
+
   contextAt(offset: number): LatexEditorContext {
     offset = Math.max(0, Math.min(this.text.length, offset));
     const cached = this.contexts.get(offset);
@@ -319,18 +336,19 @@ export class LatexDocumentState implements LatexDocumentSnapshot {
     const index = this.indexAt(offset);
     const checkpoint = this.checkpoints[index];
     const raw = checkpoint.block.raw.slice(0, offset - this.starts[index]);
-    const partial = parseBlock(raw, this.command);
-    const state = advance(checkpoint.before, partial, this.resolved.verbatimLikeEnvironments);
+    // Masking can remove tokens, never introduce them into plain text.
+    const partial = /[\\${}]/.test(raw) ? parseBlock(raw, this.command) : undefined;
+    const state = partial ? advance(checkpoint.before, partial, this.resolved.verbatimLikeEnvironments) : checkpoint.before;
     const frames: LatexEnvironmentFrame[] = state.environments.map(({ block, token }) => {
       const base = block == partial ? this.starts[index] : this.blockOffsets.get(block)!;
       return { name: token.name, beginStart: base + token.start, beginEnd: base + token.end,
         nameStart: base + token.nameStart, nameEnd: base + token.nameEnd };
     });
-    const local = getLatexContext(raw, raw.length, this.options);
+    const inComment = isInsideLatexLineComment(raw, raw.length), inMarkdownCode = isInsideMarkdownCode(raw, raw.length);
     const environmentStack = frames.map((frame) => frame.name);
     const inVerbatimLikeEnvironment = environmentStack.some((name) => this.resolved.verbatimLikeEnvironments.includes(name));
     const inTextLikeCommand = state.textDepths.length > 0;
-    const blocked = local.inComment || local.inMarkdownCode || inVerbatimLikeEnvironment || inTextLikeCommand;
+    const blocked = inComment || inMarkdownCode || inVerbatimLikeEnvironment || inTextLikeCommand;
     const delimiterFrame = state.delimiters[state.delimiters.length - 1];
     const delimiter = delimiterFrame?.token.kind;
     const delimiterStart = delimiterFrame ? (delimiterFrame.block == partial ? this.starts[index] :
@@ -340,7 +358,7 @@ export class LatexDocumentState implements LatexDocumentSnapshot {
     const inMath = !blocked && (Boolean(delimiter) || environmentStack.some((name) => this.resolved.mathEnvironments.includes(name)));
     const canSmartEnter = !blocked && Boolean(editingEnvironment && this.resolved.rowBreakEnvironments.includes(currentFrame.name));
     const canSmartTab = !blocked && Boolean(editingEnvironment && this.resolved.alignmentEnvironments.includes(currentFrame.name));
-    const context: LatexEditorContext = { ...local, environmentStack, environmentFrames: frames,
+    const context: LatexEditorContext = { inComment, inMarkdownCode, environmentStack, environmentFrames: frames,
       currentEnvironment: environmentStack[environmentStack.length - 1], currentEnvironmentFrame: frames[frames.length - 1],
       inVerbatimLikeEnvironment, inTextLikeCommand, inMath, mathKind: inMath ? delimiter || 'environment' : 'none',
       canSmartEnter, canSmartTab, canInsertAlignmentSeparator: canSmartTab, canExpandMathSnippet: inMath };
@@ -358,68 +376,66 @@ export class LatexDocumentState implements LatexDocumentSnapshot {
     return this.sanitizedCache;
   }
 
-  private buildPairs() {
-    if (this.pairsCache) return;
-    const pairs: LatexEnvironmentPair[] = [];
+  private buildDelimiters() {
+    if (this.delimitersCache) return;
     const delimiters: MathDelimiterPair[] = [];
     for (let i = 0; i < this.checkpoints.length; i++) {
       const { block, before } = this.checkpoints[i];
       const base = this.starts[i];
-      if (!block.environments.length && !block.delimiters.length) continue;
-      const environments = before.environments.slice();
-      for (const token of block.environments) {
-        const verbatim = [...environments].reverse().find((ref) => this.resolved.verbatimLikeEnvironments.includes(ref.token.name));
-        if (verbatim) {
-          if (token.kind == 'end' && token.name == verbatim.token.name) environments.splice(environments.indexOf(verbatim), 1);
-          continue;
-        }
-        if (token.kind == 'begin') { environments.push({ block, token }); continue; }
-        const index = environments.map((ref) => ref.token.name).lastIndexOf(token.name);
-        if (index < 0) continue;
-        const begin = environments.splice(index, 1)[0];
-        const beginBase = this.blockOffsets.get(begin.block)!;
-        const beginEnd = beginBase + begin.token.end;
-        pairs.push({ name: token.name, beginStart: beginBase + begin.token.start, beginEnd,
-          beginNameStart: beginBase + begin.token.nameStart, beginNameEnd: beginBase + begin.token.nameEnd,
-          endStart: base + token.start, endEnd: base + token.end,
-          endNameStart: base + token.nameStart, endNameEnd: base + token.nameEnd,
-          beginArguments: parseBracedArguments(this.text, beginEnd) });
-      }
+      if (!block.delimiters.length) continue;
       const stack = before.delimiters.slice();
       for (const token of block.delimiters) {
-        if (stack[stack.length - 1]?.token.kind == token.kind &&
-          (token.close || token.kind == 'inlineDollar' || token.kind == 'displayDollar')) {
-          const open = stack.pop()!;
-          if (token.kind == 'bracket' || token.kind == 'displayDollar') {
-            const openBase = this.blockOffsets.get(open.block)!;
-            delimiters.push({ kind: token.kind, openStart: openBase + open.token.start, openEnd: openBase + open.token.end,
-              closeStart: base + token.start, closeEnd: base + token.end });
-          }
-        } else if (!token.close) stack.push({ block, token });
+        const open = matchDelimiter(stack, block, token);
+        if (open && (token.kind === 'bracket' || token.kind === 'displayDollar')) {
+          const openBase = this.blockOffsets.get(open.block)!;
+          delimiters.push({ kind: token.kind, openStart: openBase + open.token.start, openEnd: openBase + open.token.end,
+            closeStart: base + token.start, closeEnd: base + token.end });
+        }
       }
     }
-    for (const pair of pairs) {
-      pair.beginArguments.forEach(Object.freeze);
-      Object.freeze(pair.beginArguments);
-      Object.freeze(pair);
-    }
     delimiters.forEach(Object.freeze);
-    this.pairsCache = pairs;
     this.delimitersCache = delimiters;
   }
 
   environmentPairAt(offset: number) {
     if (this.pairQueries.has(offset)) return this.pairQueries.get(offset);
-    this.buildPairs();
-    const pair = this.pairsCache!.filter((pair) => pair.beginStart <= offset && offset <= pair.endEnd)
-      .sort((a, b) => (a.endEnd - a.beginStart) - (b.endEnd - b.beginStart))[0];
+    // Include the block on the left: both endpoints of a pair are selectable.
+    const first = this.indexAt(offset - 1);
+    const stack = this.checkpoints[first].before.environments.slice();
+    let pair: LatexEnvironmentPair | undefined;
+    for (let i = first; i < this.checkpoints.length; i++) {
+      const { block } = this.checkpoints[i], base = this.starts[i];
+      for (const token of block.environments) {
+        const open = matchEnvironment(stack, block, token, this.resolved.verbatimLikeEnvironments);
+        if (!open || base + token.end < offset) continue;
+        const beginBase = this.blockOffsets.get(open.block)!;
+        const beginStart = beginBase + open.token.start, endEnd = base + token.end;
+        if (!(beginStart <= offset && offset <= endEnd) || (pair && endEnd - beginStart >= pair.endEnd - pair.beginStart)) continue;
+        pair = this.environmentPairs.get(beginStart);
+        if (!pair) {
+          const beginEnd = beginBase + open.token.end;
+          const beginArguments = parseBracedArguments(this.text, beginEnd);
+          beginArguments.forEach(Object.freeze);
+          Object.freeze(beginArguments);
+          pair = Object.freeze({ name: token.name, beginStart, beginEnd, beginArguments,
+            beginNameStart: beginBase + open.token.nameStart, beginNameEnd: beginBase + open.token.nameEnd,
+            endStart: base + token.start, endEnd, endNameStart: base + token.nameStart, endNameEnd: base + token.nameEnd });
+          this.environmentPairs.set(beginStart, pair);
+        }
+      }
+      // A later close cannot win unless its opener covers the offset and starts after the best opener.
+      if (this.starts[i + 1] > offset && !stack.some(ref => {
+        const start = this.blockOffsets.get(ref.block)! + ref.token.start;
+        return start <= offset && (!pair || start > pair.beginStart);
+      })) break;
+    }
     if (this.pairQueries.size >= 32) this.pairQueries.delete(this.pairQueries.keys().next().value!);
     this.pairQueries.set(offset, pair);
     return pair;
   }
   displayDelimiterAt(offset: number) {
     if (this.delimiterQueries.has(offset)) return this.delimiterQueries.get(offset);
-    this.buildPairs();
+    this.buildDelimiters();
     const pair = this.delimitersCache!.filter((pair) => pair.openStart <= offset && offset <= pair.closeEnd)
       .sort((a, b) => (a.closeEnd - a.openStart) - (b.closeEnd - b.openStart))[0];
     if (this.delimiterQueries.size >= 32) this.delimiterQueries.delete(this.delimiterQueries.keys().next().value!);

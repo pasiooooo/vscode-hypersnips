@@ -74,8 +74,8 @@ export function testLatexAlignment() {
   a+b &= c-d \\ %first
   longer + beta &= gamma - delta \\[2pt]    % second & ignored + =
 \end{align}`), String.raw`\begin{align}
-  a+b           & = c-d           \\ %first
-  longer + beta & = gamma - delta \\[2pt]    % second & ignored + =
+  a+b           & = c-d           \\      %first
+  longer + beta & = gamma - delta \\[2pt] % second & ignored + =
 \end{align}`);
 
   let comments = String.raw`\begin{tabular}{ll}
@@ -84,13 +84,29 @@ export function testLatexAlignment() {
   % standalone comment stays put
 \end{tabular}`;
   let formattedComments = String.raw`\begin{tabular}{ll}
-  A-B    & 10\% \\%no added space inside comment
-  Longer & 20\% \\     % second
+  A-B    & 10\% \\ %no added space inside comment
+  Longer & 20\% \\ % second
   % standalone comment stays put
 \end{tabular}`;
   assert.strictEqual(format(comments), formattedComments);
   assert.strictEqual(applyTextEditsToString(comments,
     getAlignmentEdits(comments, comments.indexOf('second') + 3)), formattedComments);
+
+  const mixed = [String.raw`\begin{matrix}`, '  a&`x%y` \\\\%first  & =',
+    '  longer&v <!-- %hidden --> \\\\*[2pt]    %second   note', '  c&`40%` \\\\',
+    '    % standalone   &', String.raw`\end{matrix}`].join('\n');
+  for (const eol of ['\n', '\r\n']) {
+    const source = mixed.replace(/\n/g, eol);
+    const result = format(source);
+    const [, first, second, third, standalone] = result.split(eol);
+    assert.strictEqual(first.indexOf('%first'), second.indexOf('%second'));
+    assert.ok(first.includes('`x%y`') && first.endsWith('%first  & ='));
+    assert.ok(second.includes('<!-- %hidden -->') && second.endsWith('\\\\*[2pt] %second   note'));
+    assert.ok(third.includes('`40%`'));
+    assert.strictEqual(standalone, '    % standalone   &');
+    const edits = getAutoAlignmentEdits(source, source.indexOf('%second'), {}, 4, new Map(), new LatexDocumentState(source));
+    assert.strictEqual(applyTextEditsToString(source, edits), result, 'snapshot and full parse agree on real comments');
+  }
 
   let tableMath = String.raw`\begin{tabular}{ll}
   A-B & $a+b$ \\
@@ -107,7 +123,7 @@ export function testLatexAlignment() {
     const source = `\\begin{${name}}${args}\n  X&${formula} \\\\*[2pt]  % keep\n  longer&z \\\\%end\n\\end{${name}}`;
     const formatted = format(source);
     assert.ok(formatted.includes(formula), `${name}: keep intentional spacing as well as compact operators`);
-    assert.ok(formatted.includes('\\\\*[2pt]  % keep') && formatted.includes('\\\\%end'), `${name}: keep row suffixes`);
+    assert.ok(formatted.includes('\\\\*[2pt] % keep') && formatted.includes('\\\\       %end'), `${name}: align notes after intact row endings`);
   }
 
   const interval = String.raw`\(x\in[0,1) + \text{A\&B}\)`;
@@ -144,23 +160,26 @@ export function testLatexAlignment() {
   assert.ok(optionalResult.includes(String.raw`\\*[3pt]`));
 
   let verb = String.raw`\begin{align}
-  \verb|a&b=1| \\
+  \verb|a&b=1%raw| \\
   a&b \\
   longer&c \\
 \end{align}`;
-  assert.ok(format(verb).includes(String.raw`  \verb|a&b=1| \\`));
+  assert.ok(format(verb).includes(String.raw`  \verb|a&b=1%raw| \\`));
   let wideSpace = '\\begin{matrix}\n  a\u3000&b \\\\\n  long&c \\\\\n\\end{matrix}';
   assert.ok(format(wideSpace).includes('a\u3000'));
 
   const noStops = String.raw`\begin{align}
-  a+b=1    % no alignment points
+  a+b=1    \% literal percent, no alignment points
 \end{align}`;
   assert.strictEqual(format(noStops), noStops);
   const unfinished = String.raw`\begin{align}
   longer&y-z \\  % leave & = and - alone
   x&    % unfinished cell
 \end{align}`;
-  assert.strictEqual(format(unfinished), unfinished.replace('x&', 'x      &').replace('longer&', 'longer & '));
+  assert.strictEqual(format(unfinished), String.raw`\begin{align}
+  longer & y-z \\ % leave & = and - alone
+  x      &        % unfinished cell
+\end{align}`);
 
   const uneven = String.raw`\begin{align}
   a-b&x+y=3&z \\%one
@@ -170,7 +189,7 @@ export function testLatexAlignment() {
   const fields = expanded.split('\n').slice(1, -1).map(line =>
     line.slice(0, line.indexOf('\\\\')).split('&').map(value => value.trim()));
   assert.deepStrictEqual(fields, [['a-b', 'x+y=3', 'z'], ['long  + 1', 'long-name=id', '']]);
-  assert.ok(expanded.includes('\\\\%one') && expanded.includes('\\\\*[2pt]    %two'));
+  assert.ok(expanded.includes('\\\\       %one') && expanded.includes('\\\\*[2pt] %two'));
   assert.deepStrictEqual(getAutoAlignmentEdits(expanded, expanded.indexOf('long-name')), []);
 
   for (let environment of [...ALIGNMENT_SEPARATOR_ENVIRONMENTS, 'custom']) {
