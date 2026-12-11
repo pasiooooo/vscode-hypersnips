@@ -12,13 +12,8 @@ export interface SnippetDiagnostic {
   snippetId?: string;
 }
 
-export interface SnippetBlock {
+export interface SnippetBlock extends SnippetUpdate {
   id: string;
-  trigger: string;
-  description: string;
-  flags: string;
-  priority: number;
-  body: string;
   language: string;
   filePath: string;
   startLine: number;
@@ -53,7 +48,6 @@ export interface SnippetUpdate {
 interface SourceLine {
   text: string;
   start: number;
-  end: number;
   endIncludingNewline: number;
 }
 
@@ -61,31 +55,14 @@ function getSourceLines(content: string) {
   let lines: SourceLine[] = [];
   let start = 0;
 
-  if (content.length == 0) {
-    return [{ text: '', start: 0, end: 0, endIncludingNewline: 0 }];
-  }
-
-  while (start < content.length) {
-    let newline = content.indexOf('\n', start);
-    if (newline == -1) {
-      lines.push({
-        text: content.slice(start),
-        start,
-        end: content.length,
-        endIncludingNewline: content.length,
-      });
-      break;
-    }
-
-    let lineEnd = newline > start && content[newline - 1] == '\r' ? newline - 1 : newline;
-    lines.push({
-      text: content.slice(start, lineEnd),
-      start,
-      end: lineEnd,
-      endIncludingNewline: newline + 1,
-    });
-    start = newline + 1;
-  }
+  do {
+    const newline = content.indexOf('\n', start);
+    const endIncludingNewline = newline < 0 ? content.length : newline + 1;
+    let end = newline < 0 ? content.length : newline;
+    if (newline >= 0 && content[end - 1] === '\r') end--;
+    lines.push({ text: content.slice(start, end), start, endIncludingNewline });
+    start = endIncludingNewline;
+  } while (start < content.length);
 
   return lines;
 }
@@ -147,44 +124,27 @@ function collectBlockDiagnostics(block: SnippetBlock) {
   return diagnostics;
 }
 
+function warnDuplicates(snippets: SnippetBlock[], message: string) {
+  if (snippets.length < 2) return;
+  for (const snippet of snippets) {
+    snippet.diagnostics.push(createDiagnostic('warning', message, snippet.startLine, snippet.id));
+  }
+}
+
 function addDuplicateDiagnostics(document: SnippetDocument) {
-  let byTrigger = new Map<string, SnippetBlock[]>();
-  let automaticByTrigger = new Map<string, SnippetBlock[]>();
-
-  for (let snippet of document.snippets) {
+  const byTrigger = new Map<string, SnippetBlock[]>();
+  for (const snippet of document.snippets) {
     if (snippet.isRegex || !snippet.trigger) continue;
-    let key = snippet.trigger;
-    let group = byTrigger.get(key);
+    const group = byTrigger.get(snippet.trigger);
     if (group) group.push(snippet);
-    else byTrigger.set(key, [snippet]);
-    if (snippet.flags.includes('A')) {
-      let automaticGroup = automaticByTrigger.get(key);
-      if (automaticGroup) automaticGroup.push(snippet);
-      else automaticByTrigger.set(key, [snippet]);
-    }
+    else byTrigger.set(snippet.trigger, [snippet]);
   }
 
-  for (let snippets of byTrigger.values()) {
-    if (snippets.length < 2) continue;
-    for (let snippet of snippets) {
-      snippet.diagnostics.push(
-        createDiagnostic('warning', `Duplicate trigger "${snippet.trigger}".`, snippet.startLine, snippet.id)
-      );
-    }
-  }
-
-  for (let snippets of automaticByTrigger.values()) {
-    if (snippets.length < 2) continue;
-    for (let snippet of snippets) {
-      snippet.diagnostics.push(
-        createDiagnostic(
-          'warning',
-          `Multiple automatic snippets use trigger "${snippet.trigger}".`,
-          snippet.startLine,
-          snippet.id
-        )
-      );
-    }
+  for (const [trigger, group] of byTrigger) {
+    if (group.length < 2) continue;
+    warnDuplicates(group, `Duplicate trigger "${trigger}".`);
+    const automatic = group.filter(snippet => snippet.flags.includes('A'));
+    warnDuplicates(automatic, `Multiple automatic snippets use trigger "${trigger}".`);
   }
 }
 
@@ -196,9 +156,7 @@ export function parseSnippetDocument(
   let lines = getSourceLines(content);
   let snippets: SnippetBlock[] = [];
   let diagnostics: SnippetDiagnostic[] = [];
-  let priority = 0;
-  let priorityStart: number | undefined;
-  let priorityLineIndex: number | undefined;
+  let pendingPriority: { value: number; lineIndex: number } | undefined;
   let inGlobal = false;
 
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
@@ -218,9 +176,7 @@ export function parseSnippetDocument(
     }
 
     if (trimmed.startsWith('priority ')) {
-      priority = Number(trimmed.substring('priority '.length).trim()) || 0;
-      priorityStart = line.start;
-      priorityLineIndex = lineIndex;
+      pendingPriority = { value: Number(trimmed.substring('priority '.length).trim()) || 0, lineIndex };
       continue;
     }
 
@@ -228,12 +184,11 @@ export function parseSnippetDocument(
       continue;
     }
 
+    const priority = pendingPriority;
+    pendingPriority = undefined;
     let header = parseHeader(trimmed);
     if (!header) {
       diagnostics.push(createDiagnostic('error', 'Invalid snippet header.', lineIndex));
-      priority = 0;
-      priorityStart = undefined;
-      priorityLineIndex = undefined;
       continue;
     }
 
@@ -242,16 +197,16 @@ export function parseSnippetDocument(
       endLineIndex++;
     }
 
-    let bodyStart = line.endIncludingNewline;
-    let bodyEnd = endLineIndex < lines.length ? lines[endLineIndex].start : content.length;
-    let body = content.slice(bodyStart, bodyEnd).replace(/\r?\n$/, '');
-    let endOffset = endLineIndex < lines.length ? lines[endLineIndex].endIncludingNewline : content.length;
+    const closing = lines[endLineIndex];
+    const bodyEnd = closing?.start ?? content.length;
+    let body = content.slice(line.endIncludingNewline, bodyEnd).replace(/\r?\n$/, '');
     let id = `${filePath}:${line.start}`;
     let isDynamic = body.includes('``');
-    let canReplacePriority = (
-      priorityLineIndex !== undefined &&
-      lines.slice(priorityLineIndex + 1, lineIndex).every((sourceLine) => sourceLine.text.trim() == '')
-    );
+    let priorityStart: number | undefined;
+    if (priority) {
+      const gap = lines.slice(priority.lineIndex + 1, lineIndex);
+      if (gap.every(sourceLine => !sourceLine.text.trim())) priorityStart = lines[priority.lineIndex].start;
+    }
     let isSimple = (
       !header.isRegex &&
       !isDynamic &&
@@ -265,15 +220,15 @@ export function parseSnippetDocument(
       trigger: header.trigger,
       description: header.description,
       flags: header.flags,
-      priority,
+      priority: priority?.value ?? 0,
       body,
       language,
       filePath,
       startLine: lineIndex,
-      endLine: endLineIndex < lines.length ? endLineIndex : lines.length - 1,
+      endLine: Math.min(endLineIndex, lines.length - 1),
       headerStart: line.start,
-      endOffset,
-      priorityStart: canReplacePriority ? priorityStart : undefined,
+      endOffset: closing?.endIncludingNewline ?? content.length,
+      priorityStart,
       isRegex: header.isRegex,
       isDynamic,
       isSimple,
@@ -287,9 +242,6 @@ export function parseSnippetDocument(
     block.diagnostics.push(...collectBlockDiagnostics(block));
     snippets.push(block);
     lineIndex = endLineIndex;
-    priority = 0;
-    priorityStart = undefined;
-    priorityLineIndex = undefined;
   }
 
   let document: SnippetDocument = {
@@ -351,6 +303,14 @@ export function serializeSnippetUpdate(update: SnippetUpdate) {
   return lines.join('\n') + '\n';
 }
 
+function checkedSnippetText(update: SnippetUpdate) {
+  const diagnostics = validateSnippetUpdate(update);
+  if (diagnostics.some((diagnostic) => diagnostic.severity == 'error')) {
+    throw new Error(diagnostics.map((diagnostic) => diagnostic.message).join('\n'));
+  }
+  return serializeSnippetUpdate(update);
+}
+
 export function applySnippetUpdate(
   content: string,
   block: SnippetBlock,
@@ -360,23 +320,15 @@ export function applySnippetUpdate(
     throw new Error('Only simple snippets can be edited in the manager.');
   }
 
-  let diagnostics = validateSnippetUpdate(update);
-  if (diagnostics.some((diagnostic) => diagnostic.severity == 'error')) {
-    throw new Error(diagnostics.map((diagnostic) => diagnostic.message).join('\n'));
-  }
-
+  const replacement = checkedSnippetText(update);
   let start = block.priorityStart ?? block.headerStart;
-  return content.slice(0, start) + serializeSnippetUpdate(update) + content.slice(block.endOffset);
+  return content.slice(0, start) + replacement + content.slice(block.endOffset);
 }
 
 export function appendSnippet(content: string, update: SnippetUpdate) {
-  let diagnostics = validateSnippetUpdate(update);
-  if (diagnostics.some((diagnostic) => diagnostic.severity == 'error')) {
-    throw new Error(diagnostics.map((diagnostic) => diagnostic.message).join('\n'));
-  }
-
+  const text = checkedSnippetText(update);
   let separator = content.length == 0 ? '' : content.endsWith('\n') ? '\n' : '\n\n';
-  return content + separator + serializeSnippetUpdate(update);
+  return content + separator + text;
 }
 
 export function deleteSnippet(content: string, block: SnippetBlock) {

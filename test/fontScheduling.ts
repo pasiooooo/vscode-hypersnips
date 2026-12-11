@@ -6,11 +6,13 @@ import { EditorFont } from '../src/fontMetrics';
 
 interface Launch {
   request?: { font: EditorFont; characters: string[] };
+  deadline: number;
   finish: (error?: Error, result?: Record<string, number> | string) => void;
 }
 
 function loadFontMetrics(coverageUnavailable = false) {
   const launches: Launch[] = [];
+  let now = 0;
   let collectedCharacters = 0;
   let coverageCompilations = 0;
   const exported: { getFontCharacterWidths?: (
@@ -37,11 +39,16 @@ function loadFontMetrics(coverageUnavailable = false) {
     require: (name: string) => {
       if (name == 'path') return path;
       if (name != 'child_process') return require(name);
-      return { execFile: (_file: string, _args: string[], _options: unknown,
+      return { execFile: (_file: string, _args: string[], options: { timeout?: number },
         callback: (error: Error | null, stdout: string) => void) => {
+        let closed = false;
         const launch: Launch = {
-          finish: (error, result = {}) => callback(error || null,
-            typeof result == 'string' ? result : JSON.stringify(result)),
+          deadline: options.timeout && options.timeout > 0 ? now + options.timeout : Infinity,
+          finish(error, result = {}) {
+            if (closed) return;
+            closed = true;
+            callback(error || null, typeof result == 'string' ? result : JSON.stringify(result));
+          },
         };
         launches.push(launch);
         return { stdin: {
@@ -52,6 +59,10 @@ function loadFontMetrics(coverageUnavailable = false) {
     },
   });
   return { getWidths: exported.getFontCharacterWidths!, launches,
+    advance(ms: number) {
+      now += ms;
+      for (const launch of launches) if (launch.deadline <= now) launch.finish(new Error('measurement timed out'));
+    },
     collectedCharacters: () => collectedCharacters, coverageCompilations: () => coverageCompilations };
 }
 
@@ -227,6 +238,46 @@ async function testCoverageFallback() {
   assert.strictEqual(coverageCompilations(), 2, 'new measurements allow coverage to be rebuilt');
 }
 
+async function queuedDeadlineTraces() {
+  const batches = ['αβ', 'βγ', 'γδ'];
+  for (let mask = 0; mask < 8; mask++) for (const outcome of ['success', 'timeout']) {
+    const replay = `font A / live=${mask} / ${outcome}`;
+    const { getWidths, launches, advance } = loadFontMetrics();
+    const active = getWidths(font('A'), 'π');
+    await flush();
+    let live = 7;
+    const queued = batches.map((glyphs, i) => getWidths(font('A'), 'π' + glyphs, () => !!(live & (1 << i))));
+    live = mask; // cancellation after enqueue, before the next process can start
+    launches[0].finish(undefined, measured(launches[0], 3));
+    await active;
+    let resolved = false;
+    const returned = Promise.all(queued).then(maps => { resolved = true; return maps; });
+    await flush();
+    const expected = [...new Set(batches.filter((_, i) => mask & (1 << i)).join(''))].sort();
+    assert.strictEqual(launches.length, mask ? 2 : 1, replay);
+    if (mask) {
+      const process = launches[1];
+      assert.deepStrictEqual([...process.request!.characters].sort(), expected, replay);
+      advance(14999);
+      await flush();
+      assert.strictEqual(resolved, false, replay + ': no early fallback');
+      if (outcome === 'success') process.finish(undefined, measured(process, 2));
+      else advance(1); // model execFile delivering its timeout error, not an OS process kill test
+      await flush();
+    }
+    assert.ok(resolved, replay + ': no waiter left hanging');
+    const hit = getWidths(font('A'), 'π' + expected.join(''));
+    await flush();
+    assert.strictEqual(launches.length, mask ? 2 : 1, replay + ': valid and failed deltas are cached');
+    for (const widths of [...await returned, await hit]) {
+      assert.strictEqual(widths.get('π'), 3, replay + ': successful baseline survives');
+      for (const glyph of 'αβγδ') {
+        assert.strictEqual(widths.get(glyph), outcome === 'success' && expected.includes(glyph) ? 2 : undefined, replay + glyph);
+      }
+    }
+  }
+}
+
 async function main() {
   await testCachedGlyphCoverage();
   await testCoverageFallback();
@@ -234,6 +285,7 @@ async function main() {
   await testMergedRequests();
   await testFourFontCache();
   await testObsoleteQueueAndFontSwitching();
+  await queuedDeadlineTraces();
   await testFailureFallbacks();
   console.log('font scheduling merge, cache, cancellation and fallback tests passed');
 }

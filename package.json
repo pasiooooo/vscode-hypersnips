@@ -3,7 +3,7 @@
 	"displayName": "vscode-hypersnips",
 	"description": "Programmable LaTeX snippets, smart alignment, and snippet management for VS Code.",
 	"icon": "images/vscode-hypersnips.png",
-	"version": "0.2.5",
+	"version": "0.3.0",
 	"publisher": "pasiooooo",
 	"author": "pasiooooo",
 	"homepage": "https://github.com/pasiooooo/vscode-hypersnips#readme",
@@ -58,7 +58,7 @@
 						"type": "boolean",
 						"default": true,
 						"scope": "language-overridable",
-						"description": "Align only column separators (&) and row endings (\\\\) in all LaTeX alignment environments, including custom ones. Preserve spacing inside cells and do not align trailing comments. Enter also seeds the new row with empty cells. Disable to keep manually entered spacing and column counts."
+						"description": "Align column separators (&), row endings (\\\\), and trailing comments (%) in all LaTeX alignment environments, including custom ones. Preserve spacing inside cells and comment text. Enter also seeds the new row with empty cells. Disable to keep manually entered spacing and column counts."
 					},
 					"hsnips.autoAlign.delayMs": {
 						"type": "integer",

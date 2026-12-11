@@ -53,6 +53,35 @@ export async function run() {
     await until(() => editor.document.getText() === 'word = WORD', 'dynamic placeholder update');
     await vscode.commands.executeCommand('hsnips.leaveSnippet');
   });
+  await test('undo restoring a literal snippet trigger is not new typing', async () => {
+    const editor = await openMarked('zz|');
+    await vscode.commands.executeCommand('deleteLeft');
+    await until(() => editor.document.getText() === 'z', 'native deletion');
+    await vscode.commands.executeCommand('undo');
+    await until(() => editor.document.getText() === 'zz', 'undo restores literal trigger');
+    await delay(100);
+    assert.strictEqual(editor.document.getText(), 'zz');
+    await vscode.commands.executeCommand('redo');
+    await until(() => editor.document.getText() === 'z', 'redo replays deletion');
+    await type('z');
+    await until(() => editor.document.getText() === 'EXPANDED', 'fresh typing still expands the same trigger');
+  });
+  await test('a half-open interval aligns and Tab lands on the next cell', async () => {
+    const editor = await openMarked('\\begin{matrix}\n[0,|1)&a \\\\\nx&b \\\\\n\\end{matrix}');
+    await configure(true);
+    await type('2');
+    await until(() => editor.document.lineAt(1).text === '[0,21) & a \\\\' &&
+      editor.document.lineAt(2).text === 'x      & b \\\\', 'real interval stops align');
+    await vscode.commands.executeCommand('hsnips.smartTab');
+    await until(() => editor.selection.active.line === 1 && editor.selection.active.character === 9, 'navigate past the real separator');
+  });
+  await test('a row token in a multiline command option is not a table row', async () => {
+    const editor = await openMarked('\\begin{tabular}{ll}\n\\cellopt{x}\n[p\\\\q] & y|\\\\\nh&z \\\\\n\\end{tabular}');
+    await configure(true);
+    await type('x');
+    await until(() => editor.document.lineAt(3).text === 'h & z \\\\', 'unprotected peer really was formatted');
+    assert.strictEqual(editor.document.lineAt(2).text, '[p\\\\q] & yx\\\\');
+  });
   await test('smart Tab and Enter, caret and undo/redo', async () => {
     const editor = await openMarked('\\begin{align}\n  a|\n\\end{align}');
     await vscode.commands.executeCommand('hsnips.smartTab');
@@ -116,19 +145,20 @@ export async function run() {
     ['align', '', 'a=b-c', 'longer  =x+y'], ['pmatrix', '', 'a+b=c', 'long-x  =y'],
     ['dcases*', '', 'pre-test id=42', 'long-prefix id=11'],
   ]) {
-    await test(name + ': idle alignment and Enter preserve cell content and trailing comments', async () => {
-      const editor = await openMarked(`\\begin{${name}}${args}\n  a|&${first} \\\\    % keep\n  longest&${second} \\\\\n\\end{${name}}`);
+    await test(name + ': idle alignment and Enter align trailing comments without changing cell content', async () => {
+      const editor = await openMarked(`\\begin{${name}}${args}\n  a|&${first} \\\\% keep:  &  =\n  longest&${second} \\\\*[2pt]    %second   text\n\\end{${name}}`);
       const line = (n: number) => editor.document.lineAt(n).text;
       const checkContent = () => {
         assert.ok(line(1).includes(first) && line(2).includes(second));
-        assert.ok(line(1).endsWith('\\\\    % keep'));
+        assert.ok(line(1).endsWith('% keep:  &  =') && line(2).endsWith('\\\\*[2pt] %second   text'));
+        assert.strictEqual(line(1).indexOf('% keep'), line(2).indexOf('%second'));
       };
       await configure(true);
       await type('x');
       await until(() => line(1).includes('ax') && line(1).indexOf('&') === line(2).indexOf('&') &&
         line(1).lastIndexOf('\\\\') === line(2).lastIndexOf('\\\\'), 'align structural anchors after typing');
       checkContent();
-      const end = editor.document.lineAt(2).range.end;
+      const end = new vscode.Position(2, line(2).indexOf('%second') - 1);
       editor.selection = new vscode.Selection(end, end);
       await vscode.commands.executeCommand('hsnips.smartEnter');
       await until(() => editor.document.lineCount === 5 && line(3).trim() === '&' &&

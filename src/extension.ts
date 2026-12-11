@@ -12,7 +12,6 @@ import { parse } from './parser';
 import { getSnippetDir } from './utils';
 import { getAutomaticCompletion, getCompletions, CompletionInfo } from './completion';
 import {
-    getLatexContext,
     getSmartEnterPlan,
     getSmartEnterRecoveryPlan,
     getSmartTabPlan,
@@ -26,6 +25,7 @@ import {
     CONVERTIBLE_ENVIRONMENTS,
     WRAPPABLE_MATH_ENVIRONMENTS,
     conversionNeedsTableArguments,
+    ConversionPlan,
     createEnvironmentNameOnlyRenamePlan,
     createEnvironmentNameSyncPlan,
     createEnvironmentConversionPlan,
@@ -75,6 +75,7 @@ interface ExpectedWrite { version: number; edits: Map<number, TextEdit> }
 const alignmentWrites = new WeakMap<vscode.TextDocument, ExpectedWrite>();
 const enterWrites = new WeakMap<vscode.TextDocument, ExpectedWrite & { caretReady: Promise<void> }>();
 let cursorRequest = 0;
+let pendingTab: { editor: vscode.TextEditor; version: number; selections: readonly vscode.Selection[]; unchanged: boolean } | undefined;
 let columnRemovalSequence = 0;
 let pendingColumnRemovals = new WeakMap<vscode.TextDocument, {
     version: number; tokens: Map<number, { id: number; offset: number }>;
@@ -167,21 +168,10 @@ function getCachedLatexContext(document: vscode.TextDocument, position: vscode.P
 }
 
 function updateMathContext(editor: vscode.TextEditor | undefined) {
-    let inLatexMath = false;
-    let canSmartEnter = false;
-    let canSmartTab = false;
-
-    if (editor) {
-        let context = getCachedLatexContext(editor.document, editor.selection.active);
-        if (context) {
-            inLatexMath = context.inMath;
-            canSmartEnter = context.canSmartEnter;
-            canSmartTab = context.canSmartTab;
-        }
-    }
-
-    setMathContext('hsnips.inLatexMath', inLatexMath);
-    setMathContext('hsnips.canSmartEnter', canSmartEnter);
+    const context = editor && getCachedLatexContext(editor.document, editor.selection.active);
+    const canSmartTab = context?.canSmartTab ?? false;
+    setMathContext('hsnips.inLatexMath', context?.inMath ?? false);
+    setMathContext('hsnips.canSmartEnter', context?.canSmartEnter ?? false);
     setMathContext('hsnips.canSmartTab', canSmartTab);
     setMathContext('hsnips.canInsertAlignmentSeparator', canSmartTab);
 }
@@ -196,24 +186,33 @@ async function typeText(text: string) {
     await vscode.commands.executeCommand('type', { text });
 }
 
+function writeEdits(editor: vscode.TextEditor, edits: readonly TextEdit[], undoStopBefore: boolean, undoStopAfter: boolean) {
+    const document = editor.document;
+    return editor.edit(builder => {
+        for (const edit of edits) {
+            builder.replace(new vscode.Range(document.positionAt(edit.start), document.positionAt(edit.end)), edit.text);
+        }
+    }, { undoStopBefore, undoStopAfter });
+}
+
 async function applyEdits(editor: vscode.TextEditor, edits: TextEdit[], undoStopBefore = true, undoStopAfter = true,
     kind: true | 'nameSync' = true) {
     applyingLatexEdit = kind;
     try {
-        return await editor.edit((editBuilder) => {
-            for (let edit of edits) {
-                editBuilder.replace(
-                    new vscode.Range(
-                        editor.document.positionAt(edit.start),
-                        editor.document.positionAt(edit.end)
-                    ),
-                    edit.text
-                );
-            }
-        }, { undoStopBefore, undoStopAfter });
+        return await writeEdits(editor, edits, undoStopBefore, undoStopAfter);
     } finally {
         applyingLatexEdit = false;
     }
+}
+
+function editorAtVersion(editor: vscode.TextEditor, version: number) {
+    return vscode.window.activeTextEditor === editor && editor.document.version === version;
+}
+
+function revealCaret(editor: vscode.TextEditor, offset: number) {
+    const position = editor.document.positionAt(offset);
+    editor.selection = new vscode.Selection(position, position);
+    editor.revealRange(new vscode.Range(position, position));
 }
 
 function alignmentConfig(document: vscode.TextDocument) {
@@ -358,8 +357,7 @@ function scheduleAlignment(editor: vscode.TextEditor, event: vscode.TextDocument
 async function flushAlignment(request: AlignmentRequest) {
     const { editor, version, targets } = request;
     const document = editor.document;
-    const requestIsCurrent = () => pendingAlignment === request && vscode.window.activeTextEditor === editor &&
-        document.version === version && isAutoAlignEnabled(document);
+    const requestIsCurrent = () => pendingAlignment === request && editorAtVersion(editor, version) && isAutoAlignEnabled(document);
     try {
         if (!requestIsCurrent()) return;
         request.timer = undefined;
@@ -417,17 +415,12 @@ async function flushAlignment(request: AlignmentRequest) {
         alignmentWrites.set(document, write);
         let applied = false;
         try {
-            applied = await editor.edit(builder => {
-                for (const edit of alignmentEdits) {
-                    builder.replace(new vscode.Range(document.positionAt(edit.start), document.positionAt(edit.end)), edit.text);
-                }
-            }, { undoStopBefore: false, undoStopAfter: false });
+            applied = await writeEdits(editor, alignmentEdits, false, false);
         } finally {
             if (!applied && alignmentWrites.get(document) === write) alignmentWrites.delete(document);
         }
         if (applied) consumeRemovals();
-        if (applied && pendingAlignment === request && document.version === version + 1 && cursorRequest === selectionRequest &&
-            vscode.window.activeTextEditor === editor) {
+        if (applied && pendingAlignment === request && cursorRequest === selectionRequest && editorAtVersion(editor, version + 1)) {
             editor.selections = selections.map(({ anchor, active }) => new vscode.Selection(
                 document.positionAt(anchor), document.positionAt(active)));
         }
@@ -454,11 +447,8 @@ async function applyEnterPlan(editor: vscode.TextEditor, version: number, plan: 
     let applied = false;
     try {
         applied = await applyEdits(editor, plan.edits, undoStopBefore, !autoAlign);
-        if (applied && plan.cursorOffset !== undefined && document.version === version + 1 &&
-            cursorRequest === selectionRequest && vscode.window.activeTextEditor === editor) {
-            const position = document.positionAt(plan.cursorOffset);
-            editor.selection = new vscode.Selection(position, position);
-            editor.revealRange(new vscode.Range(position, position));
+        if (applied && plan.cursorOffset !== undefined && cursorRequest === selectionRequest && editorAtVersion(editor, version + 1)) {
+            revealCaret(editor, plan.cursorOffset);
         }
         return applied;
     } finally {
@@ -489,8 +479,8 @@ async function smartEnter(editor: vscode.TextEditor) {
     await applyEnterPlan(editor, snapshot.version, plan, autoAlign, true);
 }
 
-function isPlainEnterChange(change: vscode.TextDocumentContentChangeEvent) {
-    return change.rangeLength == 0 && /^\r?\n[ \t]*$/.test(change.text);
+function isNewlineWithIndent(change: vscode.TextDocumentContentChangeEvent) {
+    return /^\r?\n[ \t]*$/.test(change.text);
 }
 
 async function recoverSmartEnterAfterPlainEnter(
@@ -499,9 +489,7 @@ async function recoverSmartEnterAfterPlainEnter(
     previous: LatexDocumentState | undefined,
     current: LatexDocumentState
 ) {
-    if (applyingLatexEdit || !isPlainEnterChange(change)) {
-        return false;
-    }
+    if (applyingLatexEdit) return false;
 
     let currentText = current.text;
     let beforeEnterText = previous?.text ?? (currentText.slice(0, change.rangeOffset) + currentText.slice(change.rangeOffset + change.text.length));
@@ -517,7 +505,7 @@ async function recoverSmartEnterAfterPlainEnter(
         hasPendingColumnRemoval(editor, previous ?? current, change.rangeOffset)
     );
 
-    if (!plan.handled || editor.document.version != current.version || vscode.window.activeTextEditor != editor) {
+    if (!plan.handled || !editorAtVersion(editor, current.version)) {
         return false;
     }
 
@@ -545,15 +533,14 @@ async function recoverEnvironmentNameSyncAfterChange(
         pending?.document === editor.document && pending.version === previous.version ? pending.link : undefined
     );
 
-    if (editor.document.version !== current.version || vscode.window.activeTextEditor !== editor) return false;
+    if (!editorAtVersion(editor, current.version)) return false;
     if (plan.pendingNameLink) {
         pendingEnvironmentName = { document: editor.document, version: current.version, link: plan.pendingNameLink, edits: plan.edits };
     }
     if (!plan.handled || applyingLatexEdit) return plan.handled;
 
     let next = pendingEnvironmentName;
-    while (next?.edits.length && next.document === editor.document && next.version === editor.document.version &&
-        vscode.window.activeTextEditor === editor) {
+    while (next?.edits.length && next.document === editor.document && editorAtVersion(editor, next.version)) {
         await applyEdits(editor, next.edits, false, false, 'nameSync');
         if (next === pendingEnvironmentName) break;
         next = pendingEnvironmentName;
@@ -583,6 +570,7 @@ async function fallbackTab() {
 
 async function smartTab(editor: vscode.TextEditor) {
     cursorRequest++;
+    pendingTab = undefined;
     let snapshot = getDocumentState(editor.document);
     let text = snapshot.text;
     let options = getLatexContextOptions();
@@ -608,14 +596,26 @@ async function smartTab(editor: vscode.TextEditor) {
         return plan!.cursorOffset + edits.reduce((delta, edit) => delta +
             (edit.start != own.start && edit.end <= own.start ? edit.text.length - (edit.end - edit.start) : 0), 0);
     });
-    if (edits.length && !await applyEdits(editor, edits, true, !isAutoAlignEnabled(editor.document))) return;
-    if (editor.document.version != snapshot.version + (edits.length ? 1 : 0) ||
-        vscode.window.activeTextEditor != editor) return;
-    editor.selections = cursors.map((offset) => {
-        const position = editor.document.positionAt(offset);
-        return new vscode.Selection(position, position);
-    });
-    editor.revealRange(new vscode.Range(editor.selection.active, editor.selection.active));
+    const request = pendingTab = { editor, version: snapshot.version, selections: editor.selections, unchanged: true };
+    try {
+        if (edits.length && !await applyEdits(editor, edits, true, !isAutoAlignEnabled(editor.document))) return;
+        if (pendingTab !== request || !request.unchanged || !editorAtVersion(editor, request.version + (edits.length ? 1 : 0))) return;
+        editor.selections = cursors.map(offset => {
+            const position = editor.document.positionAt(offset);
+            return new vscode.Selection(position, position);
+        });
+        editor.revealRange(new vscode.Range(editor.selection.active, editor.selection.active));
+    } finally { if (pendingTab === request) pendingTab = undefined; }
+}
+
+async function applyEnvironmentPlan(editor: vscode.TextEditor, plan: ConversionPlan, missingMessage?: string) {
+    if (!plan.handled) {
+        if (missingMessage) vscode.window.showInformationMessage(missingMessage);
+        return;
+    }
+    if (await applyEdits(editor, plan.edits) && typeof plan.cursorOffset === 'number') {
+        revealCaret(editor, plan.cursorOffset);
+    }
 }
 
 async function convertEnvironment(editor: vscode.TextEditor) {
@@ -650,36 +650,17 @@ async function convertEnvironment(editor: vscode.TextEditor) {
     }
 
     let targetArguments = '';
-    if (isTableLikeEnvironment(target.label)) {
-        let needsArguments = !environmentPair || conversionNeedsTableArguments(text, offset, target.label, snapshot);
-        if (needsArguments) {
-            let columnSpec = await vscode.window.showInputBox({
-                prompt: `Column specification for ${target.label}`,
-                value: 'c',
-                ignoreFocusOut: true,
-            });
-            if (columnSpec === undefined) {
-                return;
-            }
-            targetArguments = formatTableArguments(target.label, columnSpec);
-        }
+    if (isTableLikeEnvironment(target.label) && (!environmentPair || conversionNeedsTableArguments(text, offset, target.label, snapshot))) {
+        const args = await getTargetArgumentsIfNeeded(target.label);
+        if (args === undefined) return;
+        targetArguments = args;
     }
 
     let plan = !selection.isEmpty && !environmentPair && !delimiterPair
         ? createWrapEnvironmentPlan(text, selectionStart, selectionEnd, target.label, targetArguments)
         : createEnvironmentConversionPlan(text, offset, target.label, targetArguments, options, snapshot);
 
-    if (!plan.handled) {
-        vscode.window.showInformationMessage('No LaTeX environment or display math delimiter found at the cursor.');
-        return;
-    }
-
-    let inserted = await applyEdits(editor, plan.edits);
-    if (inserted && typeof plan.cursorOffset == 'number') {
-        let newPosition = editor.document.positionAt(plan.cursorOffset);
-        editor.selection = new vscode.Selection(newPosition, newPosition);
-        editor.revealRange(new vscode.Range(newPosition, newPosition));
-    }
+    await applyEnvironmentPlan(editor, plan, 'No LaTeX environment or display math delimiter found at the cursor.');
 }
 
 async function renameMatchingEnvironment(editor: vscode.TextEditor) {
@@ -705,16 +686,7 @@ async function renameMatchingEnvironment(editor: vscode.TextEditor) {
     }
 
     let plan = createEnvironmentNameOnlyRenamePlan(pair, targetName);
-    if (!plan.handled) {
-        return;
-    }
-
-    let inserted = await applyEdits(editor, plan.edits);
-    if (inserted && typeof plan.cursorOffset == 'number') {
-        let newPosition = editor.document.positionAt(plan.cursorOffset);
-        editor.selection = new vscode.Selection(newPosition, newPosition);
-        editor.revealRange(new vscode.Range(newPosition, newPosition));
-    }
+    await applyEnvironmentPlan(editor, plan);
 }
 
 async function pickMathStructureTarget() {
@@ -771,17 +743,7 @@ async function wrapMathStructure(editor: vscode.TextEditor) {
             snapshot
         );
 
-    if (!plan.handled) {
-        vscode.window.showInformationMessage('Select text or place the cursor inside a math structure to wrap.');
-        return;
-    }
-
-    let inserted = await applyEdits(editor, plan.edits);
-    if (inserted && typeof plan.cursorOffset == 'number') {
-        let newPosition = editor.document.positionAt(plan.cursorOffset);
-        editor.selection = new vscode.Selection(newPosition, newPosition);
-        editor.revealRange(new vscode.Range(newPosition, newPosition));
-    }
+    await applyEnvironmentPlan(editor, plan, 'Select text or place the cursor inside a math structure to wrap.');
 }
 
 async function unwrapMathStructure(editor: vscode.TextEditor) {
@@ -794,17 +756,7 @@ async function unwrapMathStructure(editor: vscode.TextEditor) {
         snapshot
     );
 
-    if (!plan.handled) {
-        vscode.window.showInformationMessage('No supported math structure found at the cursor.');
-        return;
-    }
-
-    let inserted = await applyEdits(editor, plan.edits);
-    if (inserted && typeof plan.cursorOffset == 'number') {
-        let newPosition = editor.document.positionAt(plan.cursorOffset);
-        editor.selection = new vscode.Selection(newPosition, newPosition);
-        editor.revealRange(new vscode.Range(newPosition, newPosition));
-    }
+    await applyEnvironmentPlan(editor, plan, 'No supported math structure found at the cursor.');
 }
 
 function snippetLoadKey() {
@@ -969,9 +921,6 @@ export async function expandSnippet(
 export function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(new vscode.Disposable(cancelAlignment));
     loadSnippets();
-    if (vscode.window.activeTextEditor && isLatexLikeDocument(vscode.window.activeTextEditor.document)) {
-        getDocumentState(vscode.window.activeTextEditor.document);
-    }
     updateMathContext(vscode.window.activeTextEditor);
     registerSnippetManager(context, loadSnippets, getActiveSnippetProfile);
 
@@ -1026,47 +975,18 @@ export function activate(context: vscode.ExtensionContext) {
         })
     );
 
-    context.subscriptions.push(
-        vscode.commands.registerTextEditorCommand('hsnips.smartEnter', (editor) => {
-            return smartEnter(editor);
-        })
-    );
-
-    context.subscriptions.push(
-        vscode.commands.registerTextEditorCommand('hsnips.matrixTab', (editor) => {
-            return smartTab(editor);
-        })
-    );
-
-    context.subscriptions.push(
-        vscode.commands.registerTextEditorCommand('hsnips.smartTab', (editor) => {
-            return smartTab(editor);
-        })
-    );
-
-    context.subscriptions.push(
-        vscode.commands.registerTextEditorCommand('hsnips.convertEnvironment', (editor) => {
-            return convertEnvironment(editor);
-        })
-    );
-
-    context.subscriptions.push(
-        vscode.commands.registerTextEditorCommand('hsnips.renameMatchingEnvironment', (editor) => {
-            return renameMatchingEnvironment(editor);
-        })
-    );
-
-    context.subscriptions.push(
-        vscode.commands.registerTextEditorCommand('hsnips.wrapMathStructure', (editor) => {
-            return wrapMathStructure(editor);
-        })
-    );
-
-    context.subscriptions.push(
-        vscode.commands.registerTextEditorCommand('hsnips.unwrapMathStructure', (editor) => {
-            return unwrapMathStructure(editor);
-        })
-    );
+    const editorCommands = {
+        'hsnips.smartEnter': smartEnter,
+        'hsnips.matrixTab': smartTab,
+        'hsnips.smartTab': smartTab,
+        'hsnips.convertEnvironment': convertEnvironment,
+        'hsnips.renameMatchingEnvironment': renameMatchingEnvironment,
+        'hsnips.wrapMathStructure': wrapMathStructure,
+        'hsnips.unwrapMathStructure': unwrapMathStructure,
+    };
+    for (const [id, handler] of Object.entries(editorCommands)) {
+        context.subscriptions.push(vscode.commands.registerTextEditorCommand(id, handler));
+    }
 
     context.subscriptions.push(
         vscode.workspace.onDidSaveTextDocument((document) => {
@@ -1085,17 +1005,18 @@ export function activate(context: vscode.ExtensionContext) {
         )
     );
 
-    function getDocumentLatexContext(document: vscode.TextDocument, offset: number) {
-        return getCachedLatexContext(document, document.positionAt(offset));
+    function activeEditorFor(document: vscode.TextDocument) {
+        const editor = vscode.window.activeTextEditor;
+        return editor?.document === document ? editor : undefined;
     }
 
-    function getEditorLatexContext(editor: vscode.TextEditor, position = editor.selection.start) {
-        return getDocumentLatexContext(editor.document, editor.document.offsetAt(position));
+    function snippetsFor(document: vscode.TextDocument) {
+        return SNIPPETS_BY_LANGUAGE.get(document.languageId.toLowerCase()) ?? SNIPPETS_BY_LANGUAGE.get('all');
     }
 
     function canExpandSnippetInContext(
         snippet: HSnippet,
-        latexContext: ReturnType<typeof getEditorLatexContext>
+        latexContext: ReturnType<typeof getCachedLatexContext>
     ) {
         if (snippet.math) {
             return Boolean(latexContext?.canExpandMathSnippet);
@@ -1113,11 +1034,11 @@ export function activate(context: vscode.ExtensionContext) {
             const ownAlignment = !!takeMatchingWrite(alignmentWrites, e);
             const enter = takeMatchingWrite(enterWrites, e);
             const nativeEnter = !enter && !ownAlignment && !applyingLatexEdit && !insertingSnippet && !e.reason &&
-                e.contentChanges.length > 0 && e.contentChanges.every(change => /^\r?\n[ \t]*$/.test(change.text));
+                e.contentChanges.length > 0 && e.contentChanges.every(isNewlineWithIndent);
             let newlineAlignment: AlignmentRequest | undefined;
-            let activeEditor = vscode.window.activeTextEditor;
+            const activeEditor = activeEditorFor(e.document);
             try {
-                if (activeEditor && e.document == activeEditor.document) {
+                if (activeEditor) {
                     updateMathContext(activeEditor);
                     newlineAlignment = scheduleAlignment(activeEditor, e, states?.previous, ownAlignment, enter, nativeEnter);
                 }
@@ -1132,40 +1053,32 @@ export function activate(context: vscode.ExtensionContext) {
 
                 if (!mainChange) return;
 
-                if (
-                    activeEditor &&
-                    !e.reason &&
-                    e.document == activeEditor.document &&
-                    e.contentChanges.length == 1 && states &&
-                    await recoverEnvironmentNameSyncAfterChange(
-                        activeEditor,
-                        mainChange,
-                        states.previous,
-                        states.current
-                    )
-                ) {
-                    return;
-                }
+                if (activeEditor) {
+                    const single = e.contentChanges.length === 1;
+                    if (single && !e.reason && states && await recoverEnvironmentNameSyncAfterChange(
+                        activeEditor, mainChange, states.previous, states.current
+                    )) {
+                        return;
+                    }
 
-                if (activeEditor && e.document === activeEditor.document && (nativeEnter || isPlainEnterChange(mainChange))) {
-                    if (nativeEnter && e.contentChanges.length === 1 && isPlainEnterChange(mainChange)) {
+                    const insertedNewline = mainChange.rangeLength === 0 && (nativeEnter || isNewlineWithIndent(mainChange));
+                    if (nativeEnter && single && insertedNewline) {
                         await recoverSmartEnterAfterPlainEnter(
                             activeEditor, mainChange, states?.previous, states?.current ?? getDocumentState(e.document)
                         );
                     }
-                    return;
+                    if (nativeEnter || insertedNewline) return;
                 }
 
                 // Let's try to detect only events that come from keystrokes.
-                if (mainChange.text.length != 1) return;
+                if (e.reason || mainChange.text.length != 1) return;
 
-                let snippets = SNIPPETS_BY_LANGUAGE.get(e.document.languageId.toLowerCase());
-                if (!snippets) snippets = SNIPPETS_BY_LANGUAGE.get('all');
+                let snippets = snippetsFor(e.document);
                 if (!snippets) return;
-                let editor = vscode.window.activeTextEditor;
-                if (!editor || e.document != editor.document) return;
+                const editor = activeEditorFor(e.document);
+                if (!editor) return;
 
-                let latexContext = getEditorLatexContext(editor);
+                let latexContext = getCachedLatexContext(editor.document, editor.selection.start);
                 snippets = snippets.filter((snippet) => snippet.automatic && canExpandSnippetInContext(snippet, latexContext));
 
                 let mainChangePosition = mainChange.range.start.translate(0, mainChange.text.length);
@@ -1201,18 +1114,28 @@ export function activate(context: vscode.ExtensionContext) {
 
     context.subscriptions.push(
         vscode.window.onDidChangeActiveTextEditor((editor) => {
+            // Switching away and back can leave the Tab editor and its version unchanged.
+            if (pendingTab?.editor !== editor) pendingTab = undefined;
             if (pendingAlignment && pendingAlignment.editor !== editor) cancelAlignment();
             pendingEnvironmentName = undefined;
-            if (editor) {
-                if (isLatexLikeDocument(editor.document)) getDocumentState(editor.document);
-            }
             updateMathContext(editor);
         })
     );
 
     context.subscriptions.push(
         vscode.window.onDidChangeTextEditorSelection((e) => {
-            if (e.kind) cursorRequest++;
+            if (e.kind) {
+                cursorRequest++;
+                const tab = pendingTab;
+                if (tab && tab.editor === e.textEditor) {
+                    const doc = tab.editor.document;
+                    if (e.kind !== vscode.TextEditorSelectionChangeKind.Command || doc.version !== tab.version) pendingTab = undefined;
+                    // Pre-edit Command notifications can echo the selections that launched Tab, one then several.
+                    else tab.unchanged = e.selections.length === tab.selections.length && e.selections.every((s, i) =>
+                        doc.offsetAt(s.anchor) === doc.offsetAt(tab.selections[i].anchor) &&
+                        doc.offsetAt(s.active) === doc.offsetAt(tab.selections[i].active));
+                }
+            }
             while (SNIPPET_STACK.length) {
                 if (e.selections.some((s) => SNIPPET_STACK[0].range.contains(s))) {
                     break;
@@ -1243,12 +1166,9 @@ export function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(
         vscode.languages.registerCompletionItemProvider([{ scheme: 'untitled' }, { scheme: 'file' }], {
             provideCompletionItems(document: vscode.TextDocument, position: vscode.Position) {
-                let snippets = SNIPPETS_BY_LANGUAGE.get(document.languageId.toLowerCase());
-                if (!snippets) snippets = SNIPPETS_BY_LANGUAGE.get('all');
-                if (!snippets) return;
-                let editor = vscode.window.activeTextEditor;
-                if (!editor || document != editor.document) return;
-                let latexContext = getDocumentLatexContext(document, document.offsetAt(position));
+                let snippets = snippetsFor(document);
+                if (!snippets || !activeEditorFor(document)) return;
+                let latexContext = getCachedLatexContext(document, position);
                 snippets = snippets.filter((snippet) => canExpandSnippetInContext(snippet, latexContext));
 
                 let completions = getCompletions(document, position, snippets);

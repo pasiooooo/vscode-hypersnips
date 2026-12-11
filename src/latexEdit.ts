@@ -8,6 +8,7 @@ import {
   LatexContextOptions,
   resolveLatexContextOptions,
   sanitizeLatexForParsing,
+  startsLatexOption,
 } from './latexContext';
 
 export {
@@ -308,8 +309,8 @@ export function getSmartTabPlan(
       tokens.lastIndex = end;
     } else if (symbol === '{') braces++;
     else if (symbol === '}') braces--;
-    else if (symbol === '[') brackets++;
-    else if (symbol === ']') brackets--;
+    else if (symbol === '[' && !braces && (brackets || startsLatexOption(sanitized, token.index))) brackets++;
+    else if (symbol === ']' && !braces && brackets) brackets--;
     else if (!nested && !braces && !brackets) {
       if (symbol === '&' && token.index >= offset) {
         const after = token.index + 1;

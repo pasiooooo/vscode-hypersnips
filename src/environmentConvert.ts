@@ -1,6 +1,7 @@
 import type { LatexDocumentSnapshot } from './latexDocumentState';
 import {
   findInlineLatexLiteralEnd,
+  findMatchingBrace,
   INLINE_LATEX_LITERAL_COMMAND,
   isEscaped,
   LATEX_ENVIRONMENT_TOKEN,
@@ -110,29 +111,6 @@ interface DelimiterToken {
   openEnd: number;
 }
 
-function findMatchingBrace(text: string, openBrace: number) {
-  let depth = 0;
-  for (let index = openBrace; index < text.length; index++) {
-    if (isEscaped(text, index)) {
-      continue;
-    }
-
-    if (text[index] == '{') {
-      depth++;
-      continue;
-    }
-
-    if (text[index] == '}') {
-      depth--;
-      if (depth == 0) {
-        return index;
-      }
-    }
-  }
-
-  return -1;
-}
-
 export function parseBracedArguments(text: string, start: number): LatexArgumentRange[] {
   let args: LatexArgumentRange[] = [];
   let index = start;
@@ -141,7 +119,7 @@ export function parseBracedArguments(text: string, start: number): LatexArgument
     while (/\s/.test(text[index] || '')) index++;
     if (text[index] != '{') break;
 
-    let end = findMatchingBrace(text, index);
+    let end = findMatchingBrace(text, index, text.length);
     if (end == -1) break;
 
     args.push({
@@ -185,20 +163,11 @@ export function findLatexEnvironmentPairAt(
   while ((match = environmentReg.exec(sanitized)) !== null) {
     let kind = match[1];
     let { name, nameStart, nameEnd } = getEnvironmentNameRange(match);
-    let currentVerbatim: BeginToken | undefined;
-    for (let index = stack.length - 1; index >= 0; index--) {
-      if (verbatimEnvironments.has(stack[index].name)) {
-        currentVerbatim = stack[index];
-        break;
-      }
-    }
-
-    if (currentVerbatim) {
-      if (kind == 'end' && name == currentVerbatim.name) {
-        let matchingBegin = stack.lastIndexOf(currentVerbatim);
-        if (matchingBegin != -1) {
-          stack.splice(matchingBegin, 1);
-        }
+    // Nothing is pushed inside a verbatim environment, so its opener stays on top.
+    const top = stack[stack.length - 1];
+    if (top && verbatimEnvironments.has(top.name)) {
+      if (kind == 'end' && name == top.name) {
+        stack.pop();
       }
       continue;
     }
@@ -219,14 +188,9 @@ export function findLatexEnvironmentPairAt(
       continue;
     }
 
-    let begin = stack[matchingBegin];
-    stack.splice(matchingBegin, 1);
+    const [begin] = stack.splice(matchingBegin, 1);
     pairs.push({
-      name,
-      beginStart: begin.beginStart,
-      beginEnd: begin.beginEnd,
-      beginNameStart: begin.beginNameStart,
-      beginNameEnd: begin.beginNameEnd,
+      ...begin,
       endStart: match.index,
       endEnd: environmentReg.lastIndex,
       endNameStart: nameStart,
@@ -246,6 +210,20 @@ export function findDisplayMathDelimiterAt(text: string, offset: number, snapsho
   let stack: DelimiterToken[] = [];
   let pairs: MathDelimiterPair[] = [];
 
+  function closeAt(start: number, width: number) {
+    const open = stack.pop()!;
+    const { kind } = open;
+    if (kind == 'bracket' || kind == 'displayDollar') {
+      pairs.push({
+        kind,
+        openStart: open.openStart,
+        openEnd: open.openEnd,
+        closeStart: start,
+        closeEnd: start + width,
+      });
+    }
+  }
+
   for (let index = 0; index < sanitized.length; index++) {
     let char = sanitized[index];
 
@@ -264,16 +242,7 @@ export function findDisplayMathDelimiterAt(text: string, offset: number, snapsho
       if (next == ')' || next == ']') {
         let kind = next == ')' ? 'paren' : 'bracket';
         if (stack[stack.length - 1]?.kind == kind) {
-          let open = stack.pop() as DelimiterToken;
-          if (kind == 'bracket') {
-            pairs.push({
-              kind: 'bracket',
-              openStart: open.openStart,
-              openEnd: open.openEnd,
-              closeStart: index,
-              closeEnd: index + 2,
-            });
-          }
+          closeAt(index, 2);
         }
         index++;
         continue;
@@ -288,16 +257,7 @@ export function findDisplayMathDelimiterAt(text: string, offset: number, snapsho
       let kind: DelimiterToken['kind'] = isDisplay ? 'displayDollar' : 'inlineDollar';
       let width = isDisplay ? 2 : 1;
       if (stack[stack.length - 1]?.kind == kind) {
-        let open = stack.pop() as DelimiterToken;
-        if (kind == 'displayDollar') {
-          pairs.push({
-            kind: 'displayDollar',
-            openStart: open.openStart,
-            openEnd: open.openEnd,
-            closeStart: index,
-            closeEnd: index + width,
-          });
-        }
+        closeAt(index, width);
       } else {
         stack.push({ kind, openStart: index, openEnd: index + width });
       }
@@ -368,24 +328,32 @@ export function conversionNeedsTableArguments(
   return !pair || pair.beginArguments.length == 0;
 }
 
-function getBeginArgumentsRange(pair: LatexEnvironmentPair) {
-  if (pair.beginArguments.length == 0) {
-    return { start: pair.beginEnd, end: pair.beginEnd };
-  }
-
-  return {
-    start: pair.beginArguments[0].start,
-    end: pair.beginArguments[pair.beginArguments.length - 1].end,
-  };
+function afterBeginArguments(pair: LatexEnvironmentPair) {
+  const args = pair.beginArguments;
+  return args.length ? args[args.length - 1].end : pair.beginEnd;
 }
 
 export function getEnvironmentBodyRange(pair: LatexEnvironmentPair) {
-  let bodyStart = pair.beginArguments.length > 0
-    ? pair.beginArguments[pair.beginArguments.length - 1].end
-    : pair.beginEnd;
   return {
-    start: bodyStart,
+    start: afterBeginArguments(pair),
     end: pair.endStart,
+  };
+}
+
+function renameEnvironment(pair: LatexEnvironmentPair, name: string, argumentEdit?: TextEdit): ConversionPlan {
+  if (pair.name == name && !argumentEdit) {
+    return { handled: false, edits: [] };
+  }
+
+  const edits = [
+    { start: pair.beginNameStart, end: pair.beginNameEnd, text: name },
+    { start: pair.endNameStart, end: pair.endNameEnd, text: name },
+  ];
+  if (argumentEdit) edits.push(argumentEdit);
+  return {
+    handled: true,
+    edits,
+    cursorOffset: pair.beginStart,
   };
 }
 
@@ -393,19 +361,12 @@ export function createEnvironmentNameOnlyRenamePlan(
   pair: LatexEnvironmentPair,
   targetName: string
 ): ConversionPlan {
-  let name = targetName.trim();
-  if (!isValidEnvironmentName(name) || pair.name == name) {
+  const name = targetName.trim();
+  if (!isValidEnvironmentName(name)) {
     return { handled: false, edits: [] };
   }
 
-  return {
-    handled: true,
-    edits: [
-      { start: pair.beginNameStart, end: pair.beginNameEnd, text: name },
-      { start: pair.endNameStart, end: pair.endNameEnd, text: name },
-    ],
-    cursorOffset: pair.beginStart,
-  };
+  return renameEnvironment(pair, name);
 }
 
 export function createEnvironmentRenamePlan(
@@ -414,37 +375,45 @@ export function createEnvironmentRenamePlan(
   targetName: string,
   targetArguments?: string
 ): ConversionPlan {
-  let argsRange = getBeginArgumentsRange(pair);
-  let nextArguments = normalizeArgumentsForTarget(pair.beginArguments, targetName, targetArguments);
-  let currentArgumentsText = text.slice(argsRange.start, argsRange.end);
-  let edits: TextEdit[] = [
-    { start: pair.beginNameStart, end: pair.beginNameEnd, text: targetName },
-    { start: pair.endNameStart, end: pair.endNameEnd, text: targetName },
-  ];
+  const { beginArguments } = pair;
+  const start = beginArguments.length ? beginArguments[0].start : pair.beginEnd;
+  const end = afterBeginArguments(pair);
+  const args = normalizeArgumentsForTarget(beginArguments, targetName, targetArguments);
+  const argumentEdit = text.slice(start, end) == args ? undefined : { start, end, text: args };
+  return renameEnvironment(pair, targetName, argumentEdit);
+}
 
-  if (currentArgumentsText != nextArguments) {
-    edits.push({ start: argsRange.start, end: argsRange.end, text: nextArguments });
+function sliceBodyWithoutOuterNewlines(text: string, start: number, end: number) {
+  let body = text.slice(start, end);
+  if (body.startsWith('\n')) {
+    body = body.slice(1);
   }
-
-  if (pair.name == targetName && currentArgumentsText == nextArguments) {
-    return { handled: false, edits: [] };
+  if (body.endsWith('\n')) {
+    body = body.slice(0, -1);
   }
+  return body;
+}
 
+function replaceRange(start: number, end: number, text: string, cursorOffset = start): ConversionPlan {
   return {
     handled: true,
-    edits,
-    cursorOffset: pair.beginStart,
+    edits: [{ start, end, text }],
+    cursorOffset,
   };
 }
 
-function trimOneOuterNewline(text: string) {
-  if (text.startsWith('\n')) {
-    text = text.slice(1);
-  }
-  if (text.endsWith('\n')) {
-    text = text.slice(0, -1);
-  }
-  return text;
+function wrapText(
+  start: number,
+  end: number,
+  body: string,
+  targetName: string,
+  targetArguments: string,
+  prefix = '',
+  suffix = ''
+) {
+  const opening = `${prefix}\\begin{${targetName}}${targetArguments}\n`;
+  const replacement = `${opening}${body}\n\\end{${targetName}}${suffix}`;
+  return replaceRange(start, end, replacement, start + opening.length);
 }
 
 export function createDelimiterConversionPlan(
@@ -453,15 +422,8 @@ export function createDelimiterConversionPlan(
   targetName: string,
   targetArguments = ''
 ): ConversionPlan {
-  let body = trimOneOuterNewline(text.slice(pair.openEnd, pair.closeStart));
-  let begin = `\\begin{${targetName}}${targetArguments}`;
-  let replacement = `${begin}\n${body}\n\\end{${targetName}}`;
-
-  return {
-    handled: true,
-    edits: [{ start: pair.openStart, end: pair.closeEnd, text: replacement }],
-    cursorOffset: pair.openStart + begin.length + 1,
-  };
+  const body = sliceBodyWithoutOuterNewlines(text, pair.openEnd, pair.closeStart);
+  return wrapText(pair.openStart, pair.closeEnd, body, targetName, targetArguments);
 }
 
 export function createWrapEnvironmentPlan(
@@ -471,34 +433,23 @@ export function createWrapEnvironmentPlan(
   targetName: string,
   targetArguments = ''
 ): ConversionPlan {
-  let body = text.slice(start, end);
-  let begin = `\\begin{${targetName}}${targetArguments}`;
-  let replacement = `${begin}\n${body}\n\\end{${targetName}}`;
-
-  return {
-    handled: true,
-    edits: [{ start, end, text: replacement }],
-    cursorOffset: start + begin.length + 1,
-  };
+  return wrapText(start, end, text.slice(start, end), targetName, targetArguments);
 }
 
-function createWrapBodyPlan(
+function planForMathStructure(
   text: string,
-  start: number,
-  end: number,
-  targetName: string,
-  targetArguments = ''
+  offset: number,
+  options: LatexContextOptions,
+  snapshot: LatexDocumentSnapshot | undefined,
+  forEnvironment: (pair: LatexEnvironmentPair) => ConversionPlan | undefined,
+  forDelimiter: (pair: MathDelimiterPair) => ConversionPlan
 ): ConversionPlan {
-  let body = trimOneOuterNewline(text.slice(start, end));
-  let prefix = text[start] == '\n' ? '\n' : '';
-  let suffix = text[end - 1] == '\n' ? '\n' : '';
-  let begin = `\\begin{${targetName}}${targetArguments}`;
-  let replacement = `${prefix}${begin}\n${body}\n\\end{${targetName}}${suffix}`;
-  return {
-    handled: true,
-    edits: [{ start, end, text: replacement }],
-    cursorOffset: start + prefix.length + begin.length + 1,
-  };
+  const environment = findLatexEnvironmentPairAt(text, offset, options, snapshot);
+  const plan = environment && forEnvironment(environment);
+  // An inapplicable environment falls back to the delimiter; a no-op rename does not.
+  if (plan) return plan;
+  const delimiter = findDisplayMathDelimiterAt(text, offset, snapshot);
+  return delimiter ? forDelimiter(delimiter) : { handled: false, edits: [] };
 }
 
 export function createWrapCurrentMathStructurePlan(
@@ -509,47 +460,30 @@ export function createWrapCurrentMathStructurePlan(
   options: LatexContextOptions = {},
   snapshot?: LatexDocumentSnapshot
 ): ConversionPlan {
-  let environmentPair = findLatexEnvironmentPairAt(text, offset, options, snapshot);
-  if (environmentPair) {
-    let bodyRange = getEnvironmentBodyRange(environmentPair);
-    return createWrapBodyPlan(text, bodyRange.start, bodyRange.end, targetName, targetArguments);
+  function wrapBody(start: number, end: number) {
+    const body = sliceBodyWithoutOuterNewlines(text, start, end);
+    const prefix = text[start] == '\n' ? '\n' : '';
+    const suffix = text[end - 1] == '\n' ? '\n' : '';
+    return wrapText(start, end, body, targetName, targetArguments, prefix, suffix);
   }
-
-  let delimiterPair = findDisplayMathDelimiterAt(text, offset, snapshot);
-  if (delimiterPair) {
-    return createWrapBodyPlan(text, delimiterPair.openEnd, delimiterPair.closeStart, targetName, targetArguments);
-  }
-
-  return { handled: false, edits: [] };
-}
-
-function trimOneOuterNewlinePair(text: string) {
-  if (text.startsWith('\n')) {
-    text = text.slice(1);
-  }
-  if (text.endsWith('\n')) {
-    text = text.slice(0, -1);
-  }
-  return text;
+  return planForMathStructure(text, offset, options, snapshot,
+    pair => {
+      const { start, end } = getEnvironmentBodyRange(pair);
+      return wrapBody(start, end);
+    },
+    pair => wrapBody(pair.openEnd, pair.closeStart)
+  );
 }
 
 export function createUnwrapEnvironmentPlan(text: string, pair: LatexEnvironmentPair): ConversionPlan {
-  let bodyRange = getEnvironmentBodyRange(pair);
-  let body = trimOneOuterNewlinePair(text.slice(bodyRange.start, bodyRange.end));
-  return {
-    handled: true,
-    edits: [{ start: pair.beginStart, end: pair.endEnd, text: body }],
-    cursorOffset: pair.beginStart,
-  };
+  const { start, end } = getEnvironmentBodyRange(pair);
+  const body = sliceBodyWithoutOuterNewlines(text, start, end);
+  return replaceRange(pair.beginStart, pair.endEnd, body);
 }
 
 export function createUnwrapDelimiterPlan(text: string, pair: MathDelimiterPair): ConversionPlan {
-  let body = trimOneOuterNewlinePair(text.slice(pair.openEnd, pair.closeStart));
-  return {
-    handled: true,
-    edits: [{ start: pair.openStart, end: pair.closeEnd, text: body }],
-    cursorOffset: pair.openStart,
-  };
+  const body = sliceBodyWithoutOuterNewlines(text, pair.openEnd, pair.closeStart);
+  return replaceRange(pair.openStart, pair.closeEnd, body);
 }
 
 export function createUnwrapMathStructurePlan(
@@ -558,17 +492,12 @@ export function createUnwrapMathStructurePlan(
   options: LatexContextOptions = {},
   snapshot?: LatexDocumentSnapshot
 ): ConversionPlan {
-  let environmentPair = findLatexEnvironmentPairAt(text, offset, options, snapshot);
-  if (environmentPair && WRAPPABLE_MATH_ENVIRONMENTS.indexOf(environmentPair.name) != -1) {
-    return createUnwrapEnvironmentPlan(text, environmentPair);
-  }
-
-  let delimiterPair = findDisplayMathDelimiterAt(text, offset, snapshot);
-  if (delimiterPair) {
-    return createUnwrapDelimiterPlan(text, delimiterPair);
-  }
-
-  return { handled: false, edits: [] };
+  return planForMathStructure(text, offset, options, snapshot,
+    pair => WRAPPABLE_MATH_ENVIRONMENTS.includes(pair.name)
+      ? createUnwrapEnvironmentPlan(text, pair)
+      : undefined,
+    pair => createUnwrapDelimiterPlan(text, pair)
+  );
 }
 
 export function createEnvironmentConversionPlan(
@@ -579,17 +508,10 @@ export function createEnvironmentConversionPlan(
   options: LatexContextOptions = {},
   snapshot?: LatexDocumentSnapshot
 ): ConversionPlan {
-  let environmentPair = findLatexEnvironmentPairAt(text, offset, options, snapshot);
-  if (environmentPair) {
-    return createEnvironmentRenamePlan(text, environmentPair, targetName, targetArguments);
-  }
-
-  let delimiterPair = findDisplayMathDelimiterAt(text, offset, snapshot);
-  if (delimiterPair) {
-    return createDelimiterConversionPlan(text, delimiterPair, targetName, targetArguments);
-  }
-
-  return { handled: false, edits: [] };
+  return planForMathStructure(text, offset, options, snapshot,
+    pair => createEnvironmentRenamePlan(text, pair, targetName, targetArguments),
+    pair => createDelimiterConversionPlan(text, pair, targetName, targetArguments)
+  );
 }
 
 export function isValidEnvironmentName(name: string) {

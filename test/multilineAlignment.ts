@@ -23,4 +23,22 @@ for (const literal of ['\\lstinline|a  &  b|', '\\lstinline[language=TeX]|a  \\\
     assert.deepStrictEqual(getAutoAlignmentEdits(text, offset), [], 'literal delimiters cannot create table columns');
   }
 }
+// The generator owns the interior bytes. Formatting may fill the outer row, not rewrite its formula or literal.
+for (const eol of ['\n', '\r\n']) for (let width = 2; width <= 5; width++) for (let depth = 1; depth <= 3; depth++) {
+  const wrap = (rows: string[]) => [`\\begin{tabular}{${'l'.repeat(width)}}`, ...rows, '\\end{tabular}'].join(eol);
+  const header = Array.from({ length: width }, (_, i) => `H${i}`).join(' & ') + ' \\\\';
+  const formula = ['  \\[', ...Array.from({ length: depth }, (_, i) => ' '.repeat(2 + i) + 'a  +  b = c'), '  \\]'].join(eol);
+  const text = wrap([header, formula + ' & tail \\\\']);
+  const edits = getAutoAlignmentEdits(text, text.indexOf('H0'));
+  const expectedTail = formula + ' & tail' + ' &'.repeat(width - 2) + ' \\\\';
+  assert.strictEqual(applyTextEditsToString(text, edits), wrap([header, expectedTail]));
+  for (const command of ['\\verb', '\\Verb', '\\lstinline', '\\mintinline{tex}']) for (const delimiter of ['|', '!']) {
+    const literal = command + delimiter + ('a  & \\\\  + - ').repeat(depth) + delimiter;
+    const row = '  ' + literal + ' & tail \\\\';
+    const source = wrap([header, row]);
+    const result = applyTextEditsToString(source, getAutoAlignmentEdits(source, source.indexOf('H0')));
+    assert.ok(result.includes(row), 'opaque row must not be rewritten: ' + literal);
+    assert.ok(result.startsWith(`\\begin{tabular}{${'l'.repeat(width)}}`), 'literal tokens cannot expand the declaration');
+  }
+}
 console.log('Multiline rollback: handwritten layout, CRLF and inline literal protection passed');

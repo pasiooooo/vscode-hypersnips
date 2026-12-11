@@ -93,16 +93,16 @@ for (const name of [...alignment, ...rowOnly]) {
   }
 }
 
-// All registered environments, including user additions, use the same two structural stops.
+// All registered environments align structural stops first, then real trailing comments.
 for (const name of [...alignment, 'customColumns']) {
   const options = name === 'customColumns' ? { extraAlignmentEnvironments: [name] } : {};
-  const cells = [['a=b-c', 'pre-test id=42', '\\\\% one'], ['longer  + x=2', 'long-prefix id=11', '\\\\*[2pt]    % two & =']];
-  const source = fixture(name, cells.map(([a, b, tail]) => a + '&' + b + tail).join('\n'));
-  const expected = fixture(name, cells.map(([a, b, tail]) =>
-    a.padEnd(cells[1][0].length) + ' & ' + b.padEnd(cells[1][1].length) + ' ' + tail).join('\n'));
+  const cells = [['a=b-c', 'pre-test id=42', '\\\\', '% one'], ['longer  + x=2', 'long-prefix id=11', '\\\\*[2pt]', '% two  & =']];
+  const source = fixture(name, cells.map(([a, b, end, note], i) => a + '&' + b + end + (i ? '    ' : '') + note).join('\n'));
+  const expected = fixture(name, cells.map(([a, b, end, note]) => a.padEnd(cells[1][0].length) + ' & ' +
+    b.padEnd(cells[1][1].length) + ' ' + end.padEnd(cells[1][2].length) + ' ' + note).join('\n'));
   for (const snapshot of snapshots(source, options)) {
     const edits = getAutoAlignmentEdits(source, source.indexOf('pre-test'), options, 4, new Map(), snapshot);
-    assert.strictEqual(applyTextEditsToString(source, edits), expected, `${name}: only separators and row endings align`);
+    assert.strictEqual(applyTextEditsToString(source, edits), expected, `${name}: align separators, row endings and comments only`);
   }
   assert.deepStrictEqual(getAutoAlignmentEdits(expected, expected.indexOf('pre-test'), options), [], `${name}: stable second pass`);
 }

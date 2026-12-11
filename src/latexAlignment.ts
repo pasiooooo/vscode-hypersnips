@@ -1,18 +1,20 @@
 import type { LatexDocumentSnapshot } from './latexDocumentState';
 import {
+  findLatexCommentStart,
   getLatexContext,
   LatexContextOptions,
-  resolveLatexContextOptions,
-  sanitizeLatexForParsing,
+  ALIGNMENT_SEPARATOR_ENVIRONMENTS,
+  maskMarkdownForParsing,
+  startsLatexOption,
 } from './latexContext';
-import { findLatexEnvironmentPairAt } from './environmentConvert';
+import { findLatexEnvironmentPairAt, LatexEnvironmentPair } from './environmentConvert';
 import { TextEdit } from './latexEdit';
 import { AlignmentStructure, getAlignmentColumnEdits, getAlignmentStructure } from './latexColumns';
 
 interface Anchor {
   start: number;
   end: number;
-  symbol: '&' | '\\\\';
+  symbol: '&' | '\\\\' | '%';
 }
 
 interface AlignmentRow {
@@ -20,8 +22,10 @@ interface AlignmentRow {
   source: string;
   separators: Anchor[];
   rowBreak?: Anchor;
+  comment?: Anchor;
   cursor: number;
-  output: string;
+  leading: string;
+  edits: TextEdit[];
   width: number;
 }
 
@@ -31,6 +35,8 @@ function displayWidth(
   characterWidths: ReadonlyMap<string, number>,
   width = 0
 ) {
+  if (!characterWidths.size && Number.isSafeInteger(width) && width <= Number.MAX_SAFE_INTEGER - text.length &&
+    !/[^\x20-\x7e]/.test(text)) return width + text.length;
   for (let char of text) {
     let code = char.codePointAt(0)!;
     if (char == '\t') {
@@ -55,62 +61,51 @@ function displayWidth(
   return width;
 }
 
+function setGap(row: AlignmentRow, start: number, end: number, text: string) {
+  if (row.source.slice(start, end) !== text) row.edits.push({ start: row.start + start, end: row.start + end, text });
+}
+
 function alignAnchors(
-  entries: { row: AlignmentRow; anchor: Anchor }[],
+  rows: AlignmentRow[], select: (row: AlignmentRow) => Anchor | undefined,
   tabSize: number,
   characterWidths: ReadonlyMap<string, number>
 ) {
-  if (!entries.length) return;
-  let segments = entries.map(({ row, anchor }) =>
-    row.source.slice(row.cursor, anchor.start).replace(/^[ \t]+|[ \t]+$/g, '')
-  );
-  let widths = segments.map((segment, index) =>
-    displayWidth(segment, tabSize, characterWidths, entries[index].row.width)
-  );
-  let column = Math.max(...widths.map((width, index) =>
-    width + (/[ \t]$/.test(segments[index] || entries[index].row.output) ? 0 : 1)
-  ));
-  entries.forEach(({ row, anchor }, index) => {
-    let suffix = ' '.repeat(Math.max(0, Math.round(column - widths[index]))) + anchor.symbol;
-    // The final separator of an unfinished row gets its trailing space when appending its suffix.
-    if (anchor.symbol === '&' && (row.rowBreak || anchor !== row.separators[row.separators.length - 1])) suffix += ' ';
-    row.output += segments[index] + suffix;
-    row.width = displayWidth(suffix, tabSize, characterWidths, widths[index]);
+  let column = -Infinity;
+  const cells: { row: AlignmentRow; anchor: Anchor; first: number; last: number; width: number }[] = [];
+  for (const row of rows) {
+    const anchor = select(row);
+    if (!anchor) continue;
+    let first = row.cursor, last = anchor.start;
+    while (last > first && (row.source[last - 1] === ' ' || row.source[last - 1] === '\t')) last--;
+    // Keep everything between a row ending and its note, including optional spacing arguments.
+    if (!(anchor.symbol === '%' && row.rowBreak)) {
+      while (first < last && (row.source[first] === ' ' || row.source[first] === '\t')) first++;
+    }
+    const width = displayWidth(row.source.slice(first, last), tabSize, characterWidths, row.width);
+    column = Math.max(column, width + (last === first && row.leading ? 0 : 1));
+    cells.push({ row, anchor, first, last, width });
+  }
+  for (const { row, anchor, first, last, width } of cells) {
+    const pad = ' '.repeat(Math.max(0, Math.round(column - width)));
+    if (first === last) setGap(row, row.cursor, anchor.start, row.leading + pad);
+    else {
+      setGap(row, row.cursor, first, row.leading);
+      setGap(row, last, anchor.start, pad);
+    }
+    row.leading = anchor.symbol === '&' ? ' ' : '';
+    row.width = displayWidth(pad + anchor.symbol + row.leading, tabSize, characterWidths, width);
     row.cursor = anchor.end;
-  });
+  }
 }
 
 function whitespaceEdits(row: AlignmentRow): TextEdit[] {
-  let suffix = row.source.slice(row.cursor);
-  if (!row.rowBreak && !/^[ \t]*%/.test(suffix)) {
-    suffix = ' ' + suffix.replace(/^[ \t]+/, '');
+  // A final separator owns the space before the unfinished last cell.
+  if (row.leading) {
+    let end = row.cursor;
+    while (row.source[end] === ' ' || row.source[end] === '\t') end++;
+    setGap(row, row.cursor, end, row.leading);
   }
-  let formatted = row.output + suffix;
-  let edits: TextEdit[] = [];
-  const sourceRuns = /[ \t]+/g;
-  const formattedRuns = /[ \t]+/g;
-  let sourceRun = sourceRuns.exec(row.source);
-  let formattedRun = formattedRuns.exec(formatted);
-  let sourceWhitespace = 0, formattedWhitespace = 0;
-  while (sourceRun || formattedRun) {
-    // Removing horizontal whitespace gives matching runs the same content offset.
-    const sourceKey = sourceRun ? sourceRun.index - sourceWhitespace : Infinity;
-    const formattedKey = formattedRun ? formattedRun.index - formattedWhitespace : Infinity;
-    const key = Math.min(sourceKey, formattedKey);
-    const start = key + sourceWhitespace;
-    const before = sourceKey == key ? sourceRun![0] : '';
-    const after = formattedKey == key ? formattedRun![0] : '';
-    if (before != after) edits.push({ start: row.start + start, end: row.start + start + before.length, text: after });
-    if (sourceKey == key) {
-      sourceWhitespace += before.length;
-      sourceRun = sourceRuns.exec(row.source);
-    }
-    if (formattedKey == key) {
-      formattedWhitespace += after.length;
-      formattedRun = formattedRuns.exec(formatted);
-    }
-  }
-  return edits;
+  return row.edits;
 }
 
 export function mapAlignmentOffset(offset: number, edits: TextEdit[]) {
@@ -126,6 +121,14 @@ export function mapAlignmentOffset(offset: number, edits: TextEdit[]) {
   return result;
 }
 
+function alignmentPair(text: string, offset: number, options: LatexContextOptions, snapshot?: LatexDocumentSnapshot) {
+  const context = snapshot?.alignmentContextAt?.(offset) ?? getLatexContext(text, offset, options, snapshot);
+  if (context.inMarkdownCode || context.inVerbatimLikeEnvironment) return;
+  const pair = findLatexEnvironmentPairAt(text, offset, options, snapshot);
+  return pair?.name && (ALIGNMENT_SEPARATOR_ENVIRONMENTS.includes(pair.name) || options.extraAlignmentEnvironments?.includes(pair.name))
+    ? pair : undefined;
+}
+
 export function getAlignmentEdits(
   text: string,
   offset: number,
@@ -135,19 +138,20 @@ export function getAlignmentEdits(
   snapshot?: LatexDocumentSnapshot,
   structure?: AlignmentStructure
 ): TextEdit[] {
-  let context = getLatexContext(text, offset, options, snapshot);
-  if (context.inMarkdownCode || context.inVerbatimLikeEnvironment) {
-    return [];
-  }
-  let pair = findLatexEnvironmentPairAt(text, offset, options, snapshot);
-  if (!pair || !resolveLatexContextOptions(options).alignmentEnvironments.includes(pair.name)) {
-    return [];
-  }
+  const pair = alignmentPair(text, offset, options, snapshot);
+  return pair ? formatRows(text, pair, tabSize, characterWidths, structure ?? getAlignmentStructure(text, pair, snapshot)) : [];
+}
 
-  let sanitized = snapshot ? snapshot.sanitizedText : sanitizeLatexForParsing(text);
-  structure ??= getAlignmentStructure(text, pair, snapshot);
-  const multiline = structure?.rows.filter((row) => row.dataStart !== undefined &&
-    structure!.source.slice(row.dataStart, row.complete ? row.end : row.bodyEnd).includes('\n')).map((row) => {
+type RowRange = Pick<LatexEnvironmentPair, 'beginStart' | 'beginEnd' | 'endStart'>;
+
+function multilineRows(structure: AlignmentStructure) {
+  return structure.rows.filter(row => row.dataStart !== undefined &&
+    structure.source.slice(row.dataStart, row.complete ? row.end : row.bodyEnd).includes('\n'));
+}
+
+function formatRows(text: string, pair: RowRange, tabSize: number, characterWidths: ReadonlyMap<string, number>,
+  structure?: AlignmentStructure): TextEdit[] {
+  const multiline = structure && multilineRows(structure).map(row => {
     const first = structure!.base + row.dataStart!;
     const last = text.indexOf('\n', structure!.base + (row.complete ? row.end : row.bodyEnd));
     return { start: text.lastIndexOf('\n', first - 1) + 1, end: last < 0 ? text.length : last + 1 };
@@ -159,6 +163,9 @@ export function getAlignmentEdits(
   let brackets = 0;
   let start = text.indexOf('\n', pair.beginEnd) + 1;
   if (!start) return [];
+  // The usual sanitized snapshot blanks comments too. Keep their offsets in this environment,
+  // but ignore percent signs in Markdown code and HTML comments just as the parser does.
+  const latex = maskMarkdownForParsing(text.slice(pair.beginStart, pair.endStart));
   while (start < pair.endStart) {
     while (multilineIndex < multiline.length && multiline[multilineIndex].end <= start) multilineIndex++;
     if (multiline[multilineIndex]?.start <= start) {
@@ -169,7 +176,9 @@ export function getAlignmentEdits(
     let end = newline == -1 ? text.length : newline;
     if (end > pair.endStart) break;
     let source = text.slice(start, end);
-    let line = sanitized.slice(start, end);
+    const visible = latex.slice(start - pair.beginStart, end - pair.beginStart);
+    const commentStart = visible.includes('%') ? findLatexCommentStart(visible) : -1;
+    const line = commentStart < 0 ? visible : visible.slice(0, commentStart);
     let indent = source.match(/^[ \t]*/)![0];
     const separators: Anchor[] = [];
     let rowBreak: Anchor | undefined;
@@ -196,13 +205,13 @@ export function getAlignmentEdits(
         }
         else if (symbol == '{') braces++;
         else if (symbol == '}') braces--;
-        else if (symbol == '[') brackets++;
-        else if (symbol == ']') brackets--;
+        else if (symbol == '[' && !braces && (brackets || startsLatexOption(latex, start - pair.beginStart + token.index))) brackets++;
+        else if (symbol == ']' && !braces && brackets) brackets--;
         else if (braces == 0 && brackets == 0) {
           if (symbol === '&') {
             separators.push({ start: token.index, end: tokens.lastIndex, symbol });
           } else if (symbol === '\\\\') {
-            // Only a row terminator is a stop; its star, spacing argument and comment stay verbatim.
+            // Keep the terminator and its optional spacing argument intact.
             if (/^\*?(?:\[[^\]]*\])?\s*$/.test(line.slice(tokens.lastIndex))) {
               rowBreak = { start: token.index, end: tokens.lastIndex, symbol };
             } else skip = true;
@@ -211,32 +220,34 @@ export function getAlignmentEdits(
         }
       }
     }
-    if (!skip && braces == 0 && brackets == 0 && (separators.length || rowBreak)) {
-      rows.push({ start, source, separators, rowBreak,
-        cursor: indent.length, output: indent, width: displayWidth(indent, tabSize, characterWidths) });
+    const comment: Anchor | undefined = commentStart >= 0 && !mathEnd && line.trim()
+      ? { start: commentStart, end: commentStart + 1, symbol: '%' } : undefined;
+    if (!skip && braces == 0 && brackets == 0 && (separators.length || rowBreak || comment)) {
+      rows.push({ start, source, separators, rowBreak, comment,
+        cursor: 0, leading: indent, edits: [], width: displayWidth(indent, tabSize, characterWidths) });
     }
     start = end + 1;
   }
   if (!rows.length) return [];
 
   // Padding before an empty first cell is not document indentation.
-  const contentRows = rows.filter(row => row.source.slice(row.cursor, (row.separators[0] ?? row.rowBreak!).start).trim());
-  const base = (contentRows.length ? contentRows : rows).reduce((a, b) => a.width <= b.width ? a : b);
-  const indent = base.source.slice(0, base.cursor);
-  for (const row of rows) {
-    row.output = indent;
-    row.width = base.width;
+  const dataRows = rows.filter(row => row.separators.length || row.rowBreak);
+  if (dataRows.length) {
+    const contentRows = dataRows.filter(row => row.source.slice(0, (row.separators[0] ?? row.rowBreak!).start).trim());
+    const base = (contentRows.length ? contentRows : dataRows).reduce((a, b) => a.width <= b.width ? a : b);
+    const indent = base.leading;
+    for (const row of dataRows) {
+      row.leading = indent;
+      row.width = base.width;
+    }
   }
 
   const separatorCount = rows.reduce((max, row) => Math.max(max, row.separators.length), 0);
   for (let cell = 0; cell < separatorCount; cell++) {
-    alignAnchors(rows.flatMap((row) => {
-      const anchor = row.separators[cell];
-      return anchor ? [{ row, anchor }] : [];
-    }), tabSize, characterWidths);
+    alignAnchors(rows, row => row.separators[cell], tabSize, characterWidths);
   }
-  alignAnchors(rows.flatMap((row) => row.rowBreak ? [{ row, anchor: row.rowBreak }] : []),
-    tabSize, characterWidths);
+  alignAnchors(rows, row => row.rowBreak, tabSize, characterWidths);
+  alignAnchors(rows, row => row.comment, tabSize, characterWidths);
   return rows.flatMap(whitespaceEdits);
 }
 
@@ -250,34 +261,50 @@ export function getAutoAlignmentEdits(
   snapshot?: LatexDocumentSnapshot,
   removedSeparator = false
 ): TextEdit[] {
-  const context = getLatexContext(text, offset, options, snapshot);
-  if (context.inMarkdownCode || context.inVerbatimLikeEnvironment) return [];
-  const pair = findLatexEnvironmentPairAt(text, offset, options, snapshot);
-  if (!pair || !resolveLatexContextOptions(options).alignmentEnvironments.includes(pair.name)) return [];
+  const pair = alignmentPair(text, offset, options, snapshot);
+  if (!pair) return [];
   const structure = getAlignmentStructure(text, pair, snapshot);
   const columns = structure ? getAlignmentColumnEdits(structure, offset, removedSeparator) : [];
-  if (!columns.length) return getAlignmentEdits(text, offset, options, tabSize, characterWidths, snapshot, structure);
+  if (!columns.length) return formatRows(text, pair, tabSize, characterWidths, structure);
 
+  // In a flat body, adding missing column markers cannot change the environment or line boundaries.
+  // Reparse the whole expanded source when a declaration, opaque markup or multiline row could change scope.
+  const local = offset > pair.beginEnd && offset < pair.endStart &&
+    columns.every(edit => edit.start === edit.end && edit.start >= structure!.base + structure!.declared.start) &&
+    !/`|~~~|<!--|-->|\\(?:begin|end)\b/.test(text.slice(pair.beginEnd, pair.endStart)) && !multilineRows(structure!).length;
+  const begin = local ? pair.beginStart : 0, end = local ? pair.endEnd : text.length;
   // Source anchors compose insertions, deletions and whitespace changes without overlapping edits.
   type Piece = { text: string; source?: number };
   const pieces: Piece[] = [];
-  let cursor = 0;
+  let cursor = begin;
   for (const edit of columns) {
     if (cursor < edit.start) pieces.push({ text: text.slice(cursor, edit.start), source: cursor });
     if (edit.text) pieces.push({ text: edit.text });
     cursor = edit.end;
   }
-  if (cursor < text.length) pieces.push({ text: text.slice(cursor), source: cursor });
-  const expanded = pieces.map((piece) => piece.text).join('');
-  const whitespace = getAlignmentEdits(expanded, mapAlignmentOffset(offset, columns), options, tabSize, characterWidths);
-  const formatted: Piece[] = [];
-  let index = 0, within = 0, position = 0;
+  if (cursor < end) pieces.push({ text: text.slice(cursor, end), source: cursor });
+  const expanded = pieces.map(piece => piece.text).join('');
+  const whitespace = local ? formatRows(expanded, { beginStart: 0, beginEnd: pair.beginEnd - begin,
+    endStart: expanded.length - (pair.endEnd - pair.endStart) }, tabSize, characterWidths) :
+    getAlignmentEdits(expanded, mapAlignmentOffset(offset, columns), options, tabSize, characterWidths);
+  const result: TextEdit[] = [];
+  let index = 0, within = 0, position = 0, replacement = '';
+  cursor = begin;
+  function flush(until: number) {
+    if (text.slice(cursor, until) !== replacement) result.push({ start: cursor, end: until, text: replacement });
+    replacement = '';
+  }
   function consume(end: number, retain: boolean) {
     while (position < end && index < pieces.length) {
       const piece = pieces[index];
       const length = Math.min(end - position, piece.text.length - within);
-      if (retain) formatted.push({ text: piece.text.slice(within, within + length),
-        source: piece.source === undefined ? undefined : piece.source + within });
+      if (retain) {
+        if (piece.source === undefined) replacement += piece.text.slice(within, within + length);
+        else {
+          flush(piece.source + within);
+          cursor = piece.source + within + length;
+        }
+      }
       position += length;
       within += length;
       if (within === piece.text.length) { index++; within = 0; }
@@ -286,23 +313,9 @@ export function getAutoAlignmentEdits(
   for (const edit of whitespace) {
     consume(edit.start, true);
     consume(edit.end, false);
-    if (edit.text) formatted.push({ text: edit.text });
+    replacement += edit.text;
   }
   consume(expanded.length, true);
-  const result: TextEdit[] = [];
-  cursor = 0;
-  let replacement = '';
-  function flush(end: number) {
-    if (text.slice(cursor, end) !== replacement) result.push({ start: cursor, end, text: replacement });
-    replacement = '';
-  }
-  for (const piece of formatted) {
-    if (piece.source === undefined) replacement += piece.text;
-    else {
-      flush(piece.source);
-      cursor = piece.source + piece.text.length;
-    }
-  }
-  flush(text.length);
+  flush(end);
   return result;
 }

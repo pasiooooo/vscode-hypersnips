@@ -1,4 +1,4 @@
-import { LatexEnvironmentFrame, sanitizeLatexForParsing } from './latexContext';
+import { LatexEnvironmentFrame, sanitizeLatexForParsing, startsLatexOption } from './latexContext';
 import type { LatexDocumentSnapshot } from './latexDocumentState';
 import type { TextEdit } from './latexEdit';
 
@@ -156,11 +156,20 @@ function scanRows(text: string, start: number, name: string) {
     occupiedColumns = 0; separators = []; nonData = false; controlEnd = 0; caption = false;
     dataStart = undefined;
   }
+  // Neither whitespace nor ordinary cell characters can open a group or change the column count.
+  const plain = /(\s+)|[^\s\\{}$&\[]+/y;
   for (let index = start; index < text.length;) {
     const char = text[index];
-    if (/\s/.test(char)) { index++; continue; }
-    if (char === '{') {
-      const group = groupAt(text, index);
+    plain.lastIndex = index;
+    const run = plain.exec(text);
+    if (run) {
+      if (!run[1] && !nested.length) { touch(index, plain.lastIndex); occupy(); }
+      index = plain.lastIndex;
+      continue;
+    }
+    const option = char === '[' && !nested.length && !mathEnd && startsLatexOption(text, index);
+    if (char === '{' || option) {
+      const group = option ? groupAt(text, index, '[', ']') : groupAt(text, index);
       if (!group) { valid = false; break; }
       if (!nested.length) { touch(index, group.end); occupy(); }
       index = group.end;
@@ -237,8 +246,8 @@ function scanRows(text: string, start: number, name: string) {
         const spacingStart = skipSpace(text, index);
         if (text[spacingStart] === '[') {
           const spacing = groupAt(text, spacingStart, '[', ']');
-          if (!spacing) return { rows, closed: false };
-          index = spacing.end;
+          if (spacing) index = spacing.end;
+          else if (!text.slice(index, spacingStart).includes('\n')) return { rows, closed: false };
         }
         rowStart = index;
         continue;
@@ -318,11 +327,11 @@ function scanRows(text: string, start: number, name: string) {
 
 export function getAlignmentStructure(
   text: string,
-  frame: Pick<LatexEnvironmentFrame, 'name' | 'beginStart' | 'beginEnd'>,
+  frame: Pick<LatexEnvironmentFrame, 'name' | 'beginStart' | 'beginEnd'> & { endEnd?: number },
   snapshot?: LatexDocumentSnapshot
 ) {
-  const pair = snapshot?.environmentPairAt(frame.beginEnd);
-  const end = pair?.beginStart === frame.beginStart ? pair.endEnd : text.length;
+  const pair = frame.endEnd === undefined ? snapshot?.environmentPairAt(frame.beginEnd) : undefined;
+  const end = frame.endEnd ?? (pair?.beginStart === frame.beginStart ? pair.endEnd : text.length);
   const source = sanitizeLatexForParsing(text.slice(frame.beginEnd, end));
   const declared = getAlignmentDeclaration(source, frame.name);
   if (!declared) return undefined;
@@ -369,17 +378,17 @@ export function getAlignmentColumnEdits(structure: AlignmentStructure, offset?: 
   // Ordinary typing in a shorter (often unfinished) row must not erase existing empty columns.
   // Only the row where a real separator was removed can reduce the width of its peers.
   const expected = Math.max(occupied, removalRow?.columns ?? (canShrink ? widest : occupied));
-  const edits = rows.filter((row) => row.complete && row.columns < expected).map((row) => ({
-    start: structure.base + (row.content ? row.bodyEnd : row.end),
-    end: structure.base + (row.content ? row.bodyEnd : row.end),
-    text: ' &'.repeat(expected - row.columns),
-  }));
+  const edits: TextEdit[] = [];
   for (const row of rows) {
+    if (row.complete && row.columns < expected) {
+      const start = structure.base + (row.content ? row.bodyEnd : row.end);
+      edits.push({ start, end: start, text: ' &'.repeat(expected - row.columns) });
+    }
+    if (!removalRow || !canShrink) continue;
     for (const separator of row.separators) {
-      if (removalRow && canShrink && separator.column >= expected) {
-        const start = structure.base + separator.start;
-        edits.push({ start, end: start + 1, text: '' });
-      }
+      if (separator.column < expected) continue;
+      const start = structure.base + separator.start;
+      edits.push({ start, end: start + 1, text: '' });
     }
   }
   const specification = columnSpecificationEdit(structure, expected, !!removalRow);

@@ -4,6 +4,7 @@ import * as path from 'path';
 import { getSnippetDir } from './utils';
 import {
   assertExpectedSnippetDocumentHash,
+  hashText,
   parseSnippetDocument,
   SnippetDocument,
 } from './snippetDocument';
@@ -369,8 +370,9 @@ function getHtml(
     let selectedSnippetId = state.documents[0]?.snippets[0]?.id || '';
     let editor;
     let suppressEditorChange = false;
-    let saving = false;
-    let analysisSequence = 0;
+    let pendingState;
+    let lastStateRevision = 0;
+    let requestSequence = 0;
     const dirtyFiles = new Set();
     const freshAnalysis = new Map();
     const analysisTimers = new Map();
@@ -383,12 +385,14 @@ function getHtml(
     const inspector = document.getElementById('inspector');
     const fallbackEditor = document.getElementById('fallbackEditor');
     const status = document.getElementById('status');
-    const filterIssues = document.getElementById('filterIssues');
-    const filterDuplicates = document.getElementById('filterDuplicates');
-    const filterAutomatic = document.getElementById('filterAutomatic');
-    const filterMath = document.getElementById('filterMath');
-    const filterDynamic = document.getElementById('filterDynamic');
-    const filterRegex = document.getElementById('filterRegex');
+    const filters = [
+      ['filterIssues', snippet => snippet.diagnostics.length > 0],
+      ['filterDuplicates', hasDuplicate],
+      ['filterAutomatic', snippet => snippet.flags.includes('A')],
+      ['filterMath', snippet => snippet.flags.includes('m')],
+      ['filterDynamic', snippet => snippet.isDynamic],
+      ['filterRegex', snippet => snippet.isRegex],
+    ].map(([id, matches]) => ({ control: document.getElementById(id), matches }));
     const saveButton = document.getElementById('save');
     const deleteButton = document.getElementById('deleteSnippet');
 
@@ -399,6 +403,12 @@ function getHtml(
     function currentSnippet() {
       const doc = currentDocument();
       return doc?.snippets.find(snippet => snippet.id === selectedSnippetId);
+    }
+
+    function selectAvailableSnippet(snippets = []) {
+      if (!snippets.some(snippet => snippet.id === selectedSnippetId)) {
+        selectedSnippetId = snippets[0]?.id || '';
+      }
     }
 
     function getEditorContent() {
@@ -432,7 +442,10 @@ function getHtml(
       freshAnalysis.set(nextDocument.filePath, true);
     }
 
-    function applyState(nextState) {
+    function applyState(nextState, request, savedHash) {
+      // Only a still-current explicit Reload is allowed to discard drafts.
+      const drafts = request?.type === 'reload' ? [] : state.documents.filter(doc => dirtyFiles.has(doc.filePath) &&
+        (doc.filePath !== request?.filePath || doc.content !== request?.content));
       state = nextState;
       dirtyFiles.clear();
       latestAnalysisRequest.clear();
@@ -441,20 +454,33 @@ function getHtml(
       for (const doc of state.documents) {
         freshAnalysis.set(doc.filePath, true);
       }
+      for (const draft of drafts) {
+        let disk = state.documents.find(doc => doc.filePath === draft.filePath);
+        if (!disk) {
+          disk = draft;
+          state.documents.push(disk);
+        }
+        // An external edit may have landed between writing and refreshing. Rebase only
+        // the acknowledged file, and only on the bytes we actually submitted.
+        if (disk.filePath === request?.filePath) {
+          disk.savedHash = savedHash;
+        } else {
+          disk.savedHash = draft.savedHash;
+          disk.mtimeMs = draft.mtimeMs;
+        }
+        disk.content = draft.content;
+        dirtyFiles.add(disk.filePath);
+        freshAnalysis.set(disk.filePath, false);
+        scheduleAnalyze(documentSnapshot(disk, disk.content));
+      }
       if (!state.documents.some(doc => doc.filePath === selectedFile)) {
         selectedFile = state.documents[0]?.filePath || '';
       }
       const doc = currentDocument();
-      if (!doc?.snippets.some(snippet => snippet.id === selectedSnippetId)) {
-        selectedSnippetId = doc?.snippets[0]?.id || '';
-      }
+      selectAvailableSnippet(doc?.snippets);
       setEditorContent(doc?.content || '');
       render();
-      setStatus('Ready');
-    }
-
-    function hasIssue(snippet) {
-      return snippet.diagnostics.length > 0;
+      setStatus(dirtyFiles.has(selectedFile) ? 'Unsaved changes' : 'Ready');
     }
 
     function hasDuplicate(snippet) {
@@ -466,13 +492,7 @@ function getHtml(
       return doc.snippets.filter(snippet => {
         const haystack = [snippet.trigger, snippet.description, snippet.body, snippet.flags].join('\\n').toLowerCase();
         if (q && !haystack.includes(q)) return false;
-        if (filterIssues.checked && !hasIssue(snippet)) return false;
-        if (filterDuplicates.checked && !hasDuplicate(snippet)) return false;
-        if (filterAutomatic.checked && !snippet.flags.includes('A')) return false;
-        if (filterMath.checked && !snippet.flags.includes('m')) return false;
-        if (filterDynamic.checked && !snippet.isDynamic) return false;
-        if (filterRegex.checked && !snippet.isRegex) return false;
-        return true;
+        return filters.every(({ control, matches }) => !control.checked || matches(snippet));
       });
     }
 
@@ -482,6 +502,27 @@ function getHtml(
         counts[diagnostic.severity] = (counts[diagnostic.severity] || 0) + 1;
       }
       return counts;
+    }
+
+    function element(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    }
+
+    function section(title) {
+      const node = element('div', 'section');
+      node.appendChild(element('h2', '', title));
+      return node;
+    }
+
+    function badges(tag, labels) {
+      const node = element(tag, 'badges');
+      for (const label of labels.filter(Boolean)) {
+        node.appendChild(element('span', 'badge', label));
+      }
+      return node;
     }
 
     function renderFiles() {
@@ -527,46 +568,28 @@ function getHtml(
 
       const snippets = filteredSnippets(doc);
       renderSummary(doc, snippets);
-      if (!snippets.some(snippet => snippet.id === selectedSnippetId)) {
-        selectedSnippetId = snippets[0]?.id || '';
-      }
+      selectAvailableSnippet(snippets);
 
       for (const snippet of snippets) {
-        const row = document.createElement('button');
-        row.className = 'snippet-row' + (snippet.id === selectedSnippetId ? ' active' : '');
+        const row = element('button', 'snippet-row' + (snippet.id === selectedSnippetId ? ' active' : ''));
         row.type = 'button';
         row.onclick = () => {
           selectedSnippetId = snippet.id;
-          revealSnippet(snippet);
+          goToLine(snippet.startLine);
           render();
         };
 
-        const main = document.createElement('div');
-        main.className = 'snippet-main';
-        const trigger = document.createElement('span');
-        trigger.className = 'trigger';
-        trigger.textContent = snippet.trigger || '(empty)';
-        const badges = document.createElement('span');
-        badges.className = 'badges';
-        for (const label of [
+        const main = element('div', 'snippet-main');
+        const trigger = element('span', 'trigger', snippet.trigger || '(empty)');
+        main.append(trigger, badges('span', [
           snippet.flags || '-',
           snippet.priority ? 'p' + snippet.priority : 'p0',
           snippet.isRegex ? 'regex' : '',
           snippet.isDynamic ? 'dynamic' : '',
-        ].filter(Boolean)) {
-          const badge = document.createElement('span');
-          badge.className = 'badge';
-          badge.textContent = label;
-          badges.appendChild(badge);
-        }
-        main.append(trigger, badges);
+        ]));
 
-        const meta = document.createElement('div');
-        meta.className = 'meta';
-        meta.textContent = snippet.description || snippet.body.split('\\n')[0] || ' ';
-
-        const diag = document.createElement('div');
-        diag.className = 'diag';
+        const meta = element('div', 'meta', snippet.description || snippet.body.split('\\n')[0] || ' ');
+        const diag = element('div', 'diag');
         const firstDiag = snippet.diagnostics[0];
         if (firstDiag) {
           diag.textContent = firstDiag.message;
@@ -587,78 +610,47 @@ function getHtml(
       const snippet = currentSnippet();
       inspector.innerHTML = '';
       deleteButton.disabled = !snippet || freshAnalysis.get(selectedFile) === false;
-      saveButton.disabled = saving || !doc || !dirtyFiles.has(selectedFile);
+      saveButton.disabled = isSaving() || !doc || !dirtyFiles.has(selectedFile);
 
       if (!doc) {
         inspector.innerHTML = '<div class="empty">Create a .hsnips file first.</div>';
         return;
       }
 
-      const docSection = document.createElement('div');
-      docSection.className = 'section';
-      const docTitle = document.createElement('h2');
-      docTitle.textContent = doc.fileName + (dirtyFiles.has(doc.filePath) ? ' *' : '');
-      const docMeta = document.createElement('div');
-      docMeta.className = 'meta';
-      docMeta.textContent = doc.filePath;
-      docSection.append(docTitle, docMeta);
+      const docSection = section(doc.fileName + (dirtyFiles.has(doc.filePath) ? ' *' : ''));
+      docSection.appendChild(element('div', 'meta', doc.filePath));
       inspector.appendChild(docSection);
 
       const diagnostics = doc.diagnostics.slice(0, 12);
       if (diagnostics.length > 0) {
-        const diagSection = document.createElement('div');
-        diagSection.className = 'section';
-        const title = document.createElement('h2');
-        title.textContent = 'Diagnostics';
-        diagSection.appendChild(title);
+        const diagSection = section('Diagnostics');
         for (const diagnostic of diagnostics) {
-          const row = document.createElement('div');
-          row.className = 'diagnostic-row diag ' + diagnostic.severity;
+          const row = element('div', 'diagnostic-row diag ' + diagnostic.severity);
           row.onclick = () => goToLine(diagnostic.line);
-          const message = document.createElement('div');
-          message.textContent = diagnostic.severity + ': ' + diagnostic.message;
-          const location = document.createElement('div');
-          location.className = 'meta';
-          location.textContent = 'line ' + (diagnostic.line + 1);
-          row.append(message, location);
+          row.append(
+            element('div', '', diagnostic.severity + ': ' + diagnostic.message),
+            element('div', 'meta', 'line ' + (diagnostic.line + 1))
+          );
           diagSection.appendChild(row);
         }
         inspector.appendChild(diagSection);
       }
 
       if (!snippet) {
-        const empty = document.createElement('div');
-        empty.className = 'empty';
-        empty.textContent = 'Select a snippet.';
-        inspector.appendChild(empty);
+        inspector.appendChild(element('div', 'empty', 'Select a snippet.'));
         return;
       }
 
-      const snippetSection = document.createElement('div');
-      snippetSection.className = 'section';
-      const title = document.createElement('h2');
-      title.textContent = snippet.trigger || '(empty)';
-      const meta = document.createElement('div');
-      meta.className = 'meta';
-      meta.textContent = 'line ' + (snippet.startLine + 1) + ' · ' +
-        (snippet.description || 'no description');
-      const flags = document.createElement('div');
-      flags.className = 'badges';
-      for (const label of [
+      const snippetSection = section(snippet.trigger || '(empty)');
+      const meta = element('div', 'meta', 'line ' + (snippet.startLine + 1) + ' · ' +
+        (snippet.description || 'no description'));
+      const labels = [
         snippet.flags || 'no flags',
         snippet.isRegex ? 'regex' : 'literal',
         snippet.isDynamic ? 'dynamic' : 'static',
         snippet.isSimple ? 'simple' : 'complex',
-      ]) {
-        const badge = document.createElement('span');
-        badge.className = 'badge';
-        badge.textContent = label;
-        flags.appendChild(badge);
-      }
-      const body = document.createElement('pre');
-      body.className = 'body-preview';
-      body.textContent = snippet.body || '';
-      snippetSection.append(title, meta, flags, body);
+      ];
+      snippetSection.append(meta, badges('div', labels), element('pre', 'body-preview', snippet.body || ''));
       inspector.appendChild(snippetSection);
     }
 
@@ -666,11 +658,6 @@ function getHtml(
       renderFiles();
       renderList();
       renderInspector();
-    }
-
-    function revealSnippet(snippet) {
-      if (!snippet) return;
-      goToLine(snippet.startLine);
     }
 
     function goToLine(line) {
@@ -705,13 +692,14 @@ function getHtml(
     function markEdited() {
       const doc = currentDocument();
       if (!doc || suppressEditorChange) return;
+      if (pendingState?.type === 'reload') pendingState = undefined;
       const wasDirty = dirtyFiles.has(doc.filePath);
       doc.content = getEditorContent();
       dirtyFiles.add(doc.filePath);
       freshAnalysis.set(doc.filePath, false);
-      scheduleAnalyze(doc.filePath, doc.content, doc.savedHash, doc.mtimeMs);
+      scheduleAnalyze(documentSnapshot(doc, doc.content));
       deleteButton.disabled = true;
-      saveButton.disabled = saving;
+      saveButton.disabled = isSaving();
       if (!wasDirty) {
         for (const option of fileSelect.options) {
           if (option.value === doc.filePath) {
@@ -725,37 +713,37 @@ function getHtml(
       setStatus('Unsaved changes');
     }
 
-    function scheduleAnalyze(filePath, content, documentHash, mtimeMs) {
+    function documentSnapshot(doc, content) {
+      return { filePath: doc.filePath, documentHash: doc.savedHash, mtimeMs: doc.mtimeMs, content };
+    }
+
+    function scheduleAnalyze(snapshot) {
+      const filePath = snapshot.filePath;
       const existing = analysisTimers.get(filePath);
       if (existing) clearTimeout(existing);
       const timer = setTimeout(() => {
-        const requestId = ++analysisSequence;
+        const requestId = ++requestSequence;
         latestAnalysisRequest.set(filePath, requestId);
-        vscode.postMessage({
-          type: 'analyzeDocument',
-          filePath,
-          content,
-          documentHash,
-          mtimeMs,
-          requestId,
-        });
+        vscode.postMessage({ type: 'analyzeDocument', ...snapshot, requestId });
       }, 250);
       analysisTimers.set(filePath, timer);
     }
 
+    function requestState(type, fields = {}) {
+      pendingState = { type, ...fields, requestId: ++requestSequence };
+      vscode.postMessage(pendingState);
+    }
+
+    function isSaving() {
+      return pendingState?.type === 'saveDocument';
+    }
+
     function saveDocument() {
       const doc = currentDocument();
-      if (!doc || saving) return;
-      saving = true;
+      if (!doc || isSaving()) return;
       saveButton.disabled = true;
       setStatus('Saving...');
-      vscode.postMessage({
-        type: 'saveDocument',
-        filePath: doc.filePath,
-        documentHash: doc.savedHash,
-        mtimeMs: doc.mtimeMs,
-        content: getEditorContent(),
-      });
+      requestState('saveDocument', documentSnapshot(doc, getEditorContent()));
     }
 
     function insertNewSnippet() {
@@ -780,7 +768,7 @@ function getHtml(
       if (!doc || !snippet) return;
       if (freshAnalysis.get(doc.filePath) === false) {
         setStatus('Waiting for diagnostics before deleting');
-        scheduleAnalyze(doc.filePath, getEditorContent(), doc.savedHash, doc.mtimeMs);
+        scheduleAnalyze(documentSnapshot(doc, getEditorContent()));
         return;
       }
 
@@ -860,16 +848,8 @@ function getHtml(
       render();
     };
     search.oninput = render;
-    filterIssues.onchange = render;
-    filterDuplicates.onchange = render;
-    filterAutomatic.onchange = render;
-    filterMath.onchange = render;
-    filterDynamic.onchange = render;
-    filterRegex.onchange = render;
-    document.getElementById('reload').onclick = () => {
-      saving = false;
-      vscode.postMessage({ type: 'reload' });
-    };
+    for (const { control } of filters) control.onchange = render;
+    document.getElementById('reload').onclick = () => requestState('reload');
     document.getElementById('newSnippet').onclick = insertNewSnippet;
     deleteButton.onclick = deleteCurrentSnippet;
     saveButton.onclick = saveDocument;
@@ -878,8 +858,15 @@ function getHtml(
     window.addEventListener('message', event => {
       const message = event.data;
       if (message.type === 'state') {
-        saving = false;
-        applyState(message.state);
+        if (message.requestId !== pendingState?.requestId) return;
+        // Unsolicited snapshots have no request ID. Their host revision still orders them
+        // against save/reload replies; an unversioned initial state cannot supersede a request.
+        if (message.requestId === undefined && message.revision === undefined && requestSequence > 0) return;
+        if (message.revision !== undefined && message.revision <= lastStateRevision) return;
+        lastStateRevision = message.revision ?? lastStateRevision;
+        const request = pendingState;
+        pendingState = undefined;
+        applyState(message.state, request, message.savedHash);
         return;
       }
       if (message.type === 'documentAnalyzed') {
@@ -887,15 +874,16 @@ function getHtml(
         if (latestAnalysisRequest.get(message.document.filePath) !== message.requestId) return;
         if (doc && doc.content !== message.document.content) return;
         replaceDocument(message.document);
-        if (!currentDocument()?.snippets.some(snippet => snippet.id === selectedSnippetId)) {
-          selectedSnippetId = currentDocument()?.snippets[0]?.id || '';
-        }
+        selectAvailableSnippet(currentDocument()?.snippets);
         render();
         setStatus(dirtyFiles.has(message.document.filePath) ? 'Unsaved changes' : 'Ready');
         return;
       }
       if (message.type === 'error') {
-        saving = false;
+        if (message.requestId !== undefined) {
+          if (message.requestId === pendingState?.requestId) pendingState = undefined;
+          else if (![...latestAnalysisRequest.values()].includes(message.requestId)) return;
+        }
         render();
         setStatus(message.message);
       }
@@ -945,6 +933,7 @@ function writeSnippetDocument(message: SnippetManagerMessage) {
 
   ensureFreshDocument(message.filePath, message.documentHash, message.mtimeMs);
   writeFileSync(message.filePath, message.content, 'utf8');
+  return hashText(message.content);
 }
 
 function analyzeSnippetDocument(message: SnippetManagerMessage) {
@@ -967,20 +956,25 @@ export function registerSnippetManager(
   getActiveProfile: () => string
 ) {
   let panel: vscode.WebviewPanel | undefined;
+  let stateRevision = 0;
 
-  function postState() {
+  function postState(requestId?: number, savedHash?: string) {
     if (!panel) return;
     let activeProfile = getActiveProfile();
     panel.webview.postMessage({
       type: 'state',
+      revision: ++stateRevision,
+      requestId,
+      savedHash,
       state: getWebviewState(readSnippetDocuments(getSnippetDir(), activeProfile), activeProfile),
     });
   }
 
-  async function refresh() {
-    if (!panel) return;
+  async function refresh(requestId?: number, savedHash?: string) {
+    const owner = panel;
+    if (!owner) return;
     await reloadSnippets();
-    postState();
+    if (panel === owner) postState(requestId, savedHash);
   }
 
   context.subscriptions.push(
@@ -1019,11 +1013,14 @@ export function registerSnippetManager(
         activeProfile
       );
 
-      panel.onDidDispose(() => {
-        panel = undefined;
+      const owner = panel;
+      let lastSaveId = 0;
+      owner.onDidDispose(() => {
+        if (panel === owner) panel = undefined;
       });
 
-      panel.webview.onDidReceiveMessage(async (message: SnippetManagerMessage) => {
+      owner.webview.onDidReceiveMessage(async (message: SnippetManagerMessage) => {
+        if (panel !== owner) return;
         try {
           if (message.type == 'openSource' && message.filePath) {
             await openSource(message.filePath, message.line);
@@ -1031,13 +1028,13 @@ export function registerSnippetManager(
           }
 
           if (message.type == 'reload') {
-            await refresh();
+            await refresh(message.requestId);
             return;
           }
 
           if (message.type == 'analyzeDocument') {
             let document = analyzeSnippetDocument(message);
-            panel?.webview.postMessage({
+            owner.webview.postMessage({
               type: 'documentAnalyzed',
               requestId: message.requestId,
               document,
@@ -1046,13 +1043,19 @@ export function registerSnippetManager(
           }
 
           if (message.type == 'saveDocument') {
-            writeSnippetDocument(message);
-            await refresh();
+            // IDs increase within this panel. Consume even failed attempts before any disk I/O.
+            if (message.requestId !== undefined) {
+              if (!Number.isSafeInteger(message.requestId) || message.requestId <= lastSaveId) return;
+              lastSaveId = message.requestId;
+            }
+            const savedHash = writeSnippetDocument(message);
+            await refresh(message.requestId, savedHash);
             return;
           }
         } catch (error) {
+          if (owner !== panel) return;
           let messageText = error instanceof Error ? error.message : String(error);
-          panel?.webview.postMessage({ type: 'error', message: messageText });
+          owner.webview.postMessage({ type: 'error', requestId: message.requestId, message: messageText });
         }
       });
     })
